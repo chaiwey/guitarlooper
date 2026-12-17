@@ -540,3 +540,81 @@ kbd {
 /* Armed-and-waiting: the take has not started yet, so this is not recording. */
 .rec-button.is-armed { border-color: var(--ink-muted); }
 .rec-button.is-armed .rec-dot { transform: scale(0.6); opacity: 0.75; }
+
+/* ============================================================== vocal ==== */
+.vocal {
+  margin-top: 10px;
+  padding: 12px 16px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.vocal-head {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 9px;
+}
+.vocal-head .section-label { margin: 0; }
+.vocal-status { font-size: 11px; color: var(--ink-dim); }
+.vocal.is-recording .vocal-status { color: var(--rec); }
+
+.vocal-wave {
+  display: block;
+  width: 100%;
+  height: 66px;
+  background: var(--lane);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  margin-bottom: 10px;
+}
+
+.vocal-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vocal-controls label { font-size: 11px; color: var(--ink-dim); }
+.vocal-controls input[type='range'] { flex: 0 1 120px; accent-color: var(--ink-dim); }
+.vocal-controls output { font-size: 11px; color: var(--ink-dim); min-width: 38px; text-align: right; }
+
+.t-button.primary {
+  background: var(--rec);
+  border-color: var(--rec);
+  color: #fff;
+}
+.t-button.primary:hover:not(:disabled) { background: #ff4f59; border-color: #ff4f59; }
+
+/* ============================================================== songs ==== */
+.songs-body { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }
+
+.setup-group input[type='text'] {
+  flex: 1;
+  min-width: 0;
+  background: var(--surface-raised);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  font-size: 12px;
+}
+.setup-group input[type='text']::placeholder { color: var(--ink-dim); }
+
+.song-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
+
+.song {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  grid-template-areas: 'name load delete' 'meta load delete';
+  align-items: center;
+  gap: 2px 8px;
+  padding: 8px 10px;
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+.song-name { grid-area: name; font-size: 12.5px; color: var(--ink); }
+.song-meta { grid-area: meta; font-size: 11px; color: var(--ink-dim); }
+.song-load { grid-area: load; }
+.song-delete { grid-area: delete; }
+.song.confirm-delete { border-color: var(--rec); }
+.song.confirm-delete .song-delete { color: var(--rec); border-color: var(--rec); }
+
+.song-empty { font-size: 11.5px; color: var(--ink-dim); padding: 4px 0; }

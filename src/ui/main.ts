@@ -3,6 +3,8 @@ import { buildChirp, findCorrelationPeak } from '../audio/latency.ts';
 import { dbToFraction, formatDb, gainToDb } from '../audio/units.ts';
 import { Looper, TRACK_COUNT } from '../state/looper.ts';
 import { bindSetup } from './setup.ts';
+import { bindSongs } from './songs.ts';
+import { bindVocal } from './vocal.ts';
 import { TrackLane } from './trackLane.ts';
 
 const looper = new Looper();
@@ -80,6 +82,24 @@ app.innerHTML = `
         <button class="t-button" id="trim-reset" title="Back to the full take">Full</button>
       </div>
 
+      <section class="vocal hidden" id="vocal">
+        <div class="vocal-head">
+          <h2 class="section-label">Sing over it</h2>
+          <span class="vocal-status" id="vocal-status">nothing recorded yet</span>
+        </div>
+        <canvas id="vocal-wave" class="vocal-wave"></canvas>
+        <div class="vocal-controls">
+          <button class="t-button" id="vocal-record">Record a vocal</button>
+          <button class="t-button" id="vocal-play" aria-pressed="false" disabled>Play it back</button>
+          <button class="t-button" id="vocal-export" disabled>Download MP3</button>
+          <button class="t-button" id="vocal-discard" disabled>Discard</button>
+          <span class="transport-spacer"></span>
+          <label for="vocal-level">Vocal</label>
+          <input type="range" id="vocal-level" min="-24" max="12" step="0.5" value="0" />
+          <output id="vocal-level-value">+0.0</output>
+        </div>
+      </section>
+
       <div class="keys">
         <span><kbd>space</kbd>record / close</span>
         <span><kbd>1</kbd>–<kbd>6</kbd>arm track</span>
@@ -88,6 +108,27 @@ app.innerHTML = `
         <span><kbd>C</kbd>clear armed</span>
         <span><kbd>esc</kbd>stop</span>
       </div>
+
+      <details class="setup" id="songs-panel">
+        <summary>Songs</summary>
+        <div class="setup-body songs-body">
+          <div class="setup-group">
+            <h3>Save this session</h3>
+            <div class="row">
+              <label for="song-name">Name</label>
+              <input type="text" id="song-name" placeholder="Untitled" maxlength="60" />
+              <button class="t-button" id="song-save">Save</button>
+            </div>
+            <p class="note" id="song-status">
+              Saves every track, the loop bounds and the tempo into this browser.
+            </p>
+          </div>
+          <div class="setup-group">
+            <h3>Saved songs</h3>
+            <ul class="song-list" id="song-list"></ul>
+          </div>
+        </div>
+      </details>
 
       <details class="setup" id="setup">
         <summary>Setup</summary>
@@ -213,6 +254,9 @@ el<HTMLButtonElement>('start').addEventListener('click', async () => {
     bindTempo();
     bindTrim();
     bindSetup(looper);
+    bindVocal(looper);
+    bindVocalLevel();
+    bindSongs(looper);
     looper.onChange(render);
     render();
     tick();
@@ -474,4 +518,17 @@ function syncTrim(): void {
   }
   el<HTMLButtonElement>('trim-reset').disabled =
     startSec < 0.0005 && takeSeconds - endSec < 0.0005;
+}
+
+/** Vocal level sits in the vocal strip but drives the mix, so it lives here. */
+function bindVocalLevel(): void {
+  const slider = el<HTMLInputElement>('vocal-level');
+  const readout = el<HTMLOutputElement>('vocal-level-value');
+  const apply = () => {
+    const db = Number(slider.value);
+    readout.textContent = formatDb(db);
+    looper.setVocalLevelDb(db);
+  };
+  slider.addEventListener('input', apply);
+  apply();
 }

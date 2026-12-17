@@ -24,6 +24,10 @@ export const TRACK_COLORS = [
   '#008300', // 6 green
 ] as const;
 
+/** The vocal is not one of the six tracks, so it gets its own hue. Validated
+ *  as a seventh slot against the same lane surface: all checks still pass. */
+export const VOCAL_COLOR = '#9085e9';
+
 export const LANE_SURFACE = '#13161c';
 
 export function trackColor(index: number): string {

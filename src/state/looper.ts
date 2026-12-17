@@ -5,6 +5,11 @@ import { LoopRecorder } from '../audio/recorder.ts';
 import { LoopTrack } from '../audio/track.ts';
 import { isAudible, isSilencedBySolo, type MixState } from './mix.ts';
 import {
+  floatToPcm16,
+  pcm16ToFloat,
+  type StoredSong,
+} from './songStore.ts';
+import {
   framesToSeconds,
   nextBoundary,
   overdubWindow,
@@ -44,6 +49,9 @@ const TAKE_HEADROOM_SEC = 0.15;
 
 /** A loop can never be trimmed below this -- shorter is not a loop. */
 export const MIN_LOOP_SEC = 0.25;
+
+/** Ceiling on a single vocal take. Memory grows with what is actually held. */
+const VOCAL_MAX_SEC = 600;
 
 /**
  * When an overdub actually captures.
@@ -111,6 +119,15 @@ export class Looper {
   private overdubMode: OverdubMode = 'next';
   /** Context time an armed overdub begins capturing. */
   private pendingTakeStart = 0;
+
+  private levels: number[] = Array.from({ length: TRACK_COUNT }, () => 0);
+
+  /** Vocal take recorded over the backing, free length rather than looped. */
+  private vocalRecorder: LoopRecorder | null = null;
+  private vocalRecording = false;
+  private vocalStartFrame = 0;
+  private vocalSamples: Float32Array | null = null;
+  private vocalLevel = 0;
 
   private bpm = 90;
   private beatsPerBar = 4;
@@ -193,7 +210,12 @@ export class Looper {
     const ctx = this.engine.ctx!;
 
     this.recorderInstance = new LoopRecorder(ctx.sampleRate);
-    this.engine.onChunk((chunk) => this.recorderInstance?.push(chunk));
+    this.vocalRecorder = new LoopRecorder(ctx.sampleRate, VOCAL_MAX_SEC);
+    this.engine.onChunk((chunk) => {
+      this.recorderInstance?.push(chunk);
+      // Fed only while singing, so memory tracks what is actually recorded.
+      if (this.vocalRecording) this.vocalRecorder?.push(chunk);
+    });
     this.metronome = new Metronome(ctx, ctx.destination);
 
     this.tracks = Array.from(
@@ -610,7 +632,147 @@ export class Looper {
   }
 
   setTrackLevelDb(index: number, db: number): void {
+    this.levels[index] = db;
     this.tracks[index]?.setLevelDb(db);
+  }
+
+  trackLevelDb(index: number): number {
+    return this.levels[index] ?? 0;
+  }
+
+  /* --------------------------------------------------------------- vocal */
+
+  get vocal(): { samples: Float32Array | null; recording: boolean; levelDb: number } {
+    return {
+      samples: this.vocalSamples,
+      recording: this.vocalRecording,
+      levelDb: this.vocalLevel,
+    };
+  }
+
+  setVocalLevelDb(db: number): void {
+    this.vocalLevel = db;
+    this.emit();
+  }
+
+  /**
+   * Sing over the backing.
+   *
+   * Restarts the loop from the top so the take has a known origin, then
+   * records freely -- the vocal is not quantised to the loop, it just runs
+   * over however many cycles you sing for.
+   */
+  startVocal(): void {
+    const ctx = this.engine.ctx;
+    if (!ctx || !this.hasLoop || this.vocalRecording) return;
+
+    this.vocalRecorder?.clear();
+    this.vocalSamples = null;
+
+    const when = ctx.currentTime + SCHEDULE_LOOKAHEAD_SEC;
+    this.loopStartTime = when;
+    for (const track of this.tracks) {
+      if (!track.isEmpty) track.start(when, 0);
+    }
+    this.state = 'playing';
+    if (this.clickEnabled) this.startClickWithLoop();
+
+    // Align the vocal's first sample with loop phase zero, compensated for
+    // the round trip exactly as a take is.
+    this.vocalStartFrame = secondsToFrames(when, ctx.sampleRate) + this.latencyOffsetFrames;
+    this.vocalRecording = true;
+    this.emit();
+  }
+
+  async stopVocal(): Promise<void> {
+    const ctx = this.engine.ctx;
+    if (!ctx || !this.vocalRecording) return;
+
+    const endFrame = this.engine.currentFrame + this.latencyOffsetFrames;
+    // Wait for the compensated tail, which is still in flight.
+    await delay((this.latencyOffsetFrames / ctx.sampleRate) * 1000 + 40);
+    this.engine.flushCapture();
+    await delay(15);
+
+    this.vocalRecording = false;
+    const slice = this.vocalRecorder?.slice(this.vocalStartFrame, endFrame) ?? null;
+    this.vocalSamples = slice && slice.covered > 0 ? slice.samples : null;
+    this.vocalRecorder?.clear();
+    this.emit();
+  }
+
+  clearVocal(): void {
+    this.vocalRecording = false;
+    this.vocalSamples = null;
+    this.vocalRecorder?.clear();
+    this.emit();
+  }
+
+  /* ------------------------------------------------------- save and load */
+
+  /** Everything needed to rebuild this session later. */
+  exportSong(name: string): StoredSong | null {
+    if (this.recordedFrames <= 0) return null;
+    const tracks = [];
+    for (let index = 0; index < TRACK_COUNT; index++) {
+      const source = this.takeSources[index];
+      if (!source) continue;
+      tracks.push({
+        index,
+        levelDb: this.levels[index] ?? 0,
+        muted: this.muted.has(index),
+        pcm: floatToPcm16(source),
+      });
+    }
+    if (tracks.length === 0) return null;
+
+    return {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+      name,
+      savedAt: Date.now(),
+      sampleRate: this.sampleRate,
+      bpm: this.bpm,
+      beatsPerBar: this.beatsPerBar,
+      loopStartFrames: this.loopStartFrames,
+      loopFrames: this.loopFrames,
+      recordedFrames: this.recordedFrames,
+      tracks,
+    };
+  }
+
+  /**
+   * Restore a saved song.
+   *
+   * A song saved at another sample rate is rescaled by frame count rather than
+   * resampled: the pitch would shift, but refusing to open it at all is worse,
+   * and this only arises if the audio hardware changed.
+   */
+  importSong(song: StoredSong): void {
+    const ctx = this.engine.ctx;
+    if (!ctx) return;
+
+    this.stop();
+    this.clearAll();
+
+    const ratio = song.sampleRate > 0 ? ctx.sampleRate / song.sampleRate : 1;
+    this.bpm = song.bpm;
+    this.beatsPerBar = song.beatsPerBar;
+    this.loopStartFrames = Math.round(song.loopStartFrames * ratio);
+    this.loopFrames = Math.round(song.loopFrames * ratio);
+    this.recordedFrames = Math.round(song.recordedFrames * ratio);
+
+    for (const track of song.tracks) {
+      if (track.index < 0 || track.index >= TRACK_COUNT) continue;
+      this.takeSources[track.index] = pcm16ToFloat(track.pcm);
+      this.levels[track.index] = track.levelDb;
+      this.tracks[track.index]?.setLevelDb(track.levelDb);
+      if (track.muted) this.muted.add(track.index);
+      this.rebuildTrack(track.index);
+    }
+
+    this.applyMix();
+    this.state = this.hasLoop ? 'stopped' : 'idle';
+    this.emit();
   }
 
   setMuted(index: number, muted: boolean): void {
