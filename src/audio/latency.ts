@@ -181,33 +181,42 @@ export async function detectOutputPath(
   const ctx = engine.ctx;
   if (!ctx) throw new Error('Audio engine not started');
 
+  /**
+   * Median RMS, not peak.
+   *
+   * Peak makes this fragile: one transient during the floor window -- a chair,
+   * a cough, a door -- pins the floor near the tone level and the check
+   * reports "no air path" in a room that is perfectly fine. A median over RMS
+   * readings ignores anything brief.
+   */
   const sample = async (ms: number): Promise<number> => {
-    let peak = 0;
+    const readings: number[] = [];
     const deadline = performance.now() + ms;
     while (performance.now() < deadline) {
-      peak = Math.max(peak, engine.readLevel().peak);
+      readings.push(engine.readLevel().rms);
       await new Promise((resolve) => setTimeout(resolve, 16));
     }
-    return 20 * Math.log10(Math.max(peak, 1e-7));
+    return 20 * Math.log10(Math.max(median(readings), 1e-7));
   };
 
-  const wasGated = true;
   engine.setGateEnabled(false);
   try {
-    const floorDb = await sample(600);
+    const floorDb = await sample(700);
     const osc = new OscillatorNode(ctx, { frequency: 1000 });
-    const gain = new GainNode(ctx, { gain: 0.5 });
+    const gain = new GainNode(ctx, { gain: 0.8 });
     osc.connect(gain);
     gain.connect(ctx.destination);
     osc.start();
-    const toneDb = await sample(800);
+    // Let the tone reach the speaker and come back before judging it.
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    const toneDb = await sample(900);
     osc.stop();
     osc.disconnect();
     gain.disconnect();
     const riseDb = toneDb - floorDb;
-    return { audible: riseDb > 12, riseDb };
+    return { audible: riseDb > 10, riseDb };
   } finally {
-    engine.setGateEnabled(wasGated);
+    engine.setGateEnabled(true);
   }
 }
 
