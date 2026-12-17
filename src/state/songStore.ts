@@ -19,6 +19,12 @@ export interface StoredTrack {
   pcm: ArrayBuffer;
 }
 
+export interface StoredVocal {
+  /** Int16 PCM of the vocal take. */
+  pcm: ArrayBuffer;
+  levelDb: number;
+}
+
 export interface StoredSong {
   id: string;
   name: string;
@@ -30,6 +36,8 @@ export interface StoredSong {
   loopFrames: number;
   recordedFrames: number;
   tracks: StoredTrack[];
+  /** Optional: songs saved before vocals were persisted have none. */
+  vocal?: StoredVocal | null;
 }
 
 /** Listing shape: everything but the audio, so a list does not load megabytes. */
@@ -39,6 +47,7 @@ export interface SongSummary {
   savedAt: number;
   loopSeconds: number;
   trackCount: number;
+  vocalSeconds: number;
 }
 
 export function floatToPcm16(samples: Float32Array): ArrayBuffer {
@@ -113,6 +122,10 @@ export async function listSongs(): Promise<SongSummary[]> {
       savedAt: song.savedAt,
       loopSeconds: song.sampleRate > 0 ? song.loopFrames / song.sampleRate : 0,
       trackCount: song.tracks.length,
+      vocalSeconds:
+        song.vocal && song.sampleRate > 0
+          ? song.vocal.pcm.byteLength / 2 / song.sampleRate
+          : 0,
     }))
     .sort((a, b) => b.savedAt - a.savedAt);
 }

@@ -16,6 +16,23 @@
 
   /* The only accent in the chrome. Record, and nothing else. */
   --rec: #f2404a;
+  --rec-hover: #ff4f59;
+
+  /* Interaction surfaces, so hover/active/pressed are not one-off hexes. */
+  --surface-hover: #22262b;
+  --surface-active: #191d21;
+  --surface-pressed: #2a3038;
+  --surface-pressed-hover: #313843;
+  --border-hover: #3d434c;
+
+  /* Layout spacing. Component-internal padding may still be optically tuned
+     (a 21px chip wants 5px, not 4px) -- this scale governs gaps and sections. */
+  --s1: 4px;
+  --s2: 8px;
+  --s3: 12px;
+  --s4: 16px;
+  --s5: 20px;
+  --s6: 24px;
 
   --radius: 8px;
   --radius-sm: 5px;
@@ -55,7 +72,7 @@ button, input, select { font: inherit; }
 .app {
   max-width: 1100px;
   margin: 0 auto;
-  padding: 20px 20px 56px;
+  padding: var(--s5) var(--s5) 56px;
 }
 
 .section-label {
@@ -74,11 +91,11 @@ button, input, select { font: inherit; }
   z-index: var(--z-sticky);
   display: flex;
   align-items: center;
-  gap: 14px;
+  gap: var(--s3);
   flex-wrap: wrap;
-  row-gap: 10px;
-  padding: 12px 16px;
-  margin-bottom: 14px;
+  row-gap: var(--s2);
+  padding: var(--s3) var(--s4);
+  margin-bottom: var(--s3);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -137,18 +154,18 @@ button, input, select { font: inherit; }
   white-space: nowrap;
   transition: background var(--t), border-color var(--t), color var(--t);
 }
-.t-button:hover:not(:disabled) { background: #22262b; border-color: #3d434c; }
-.t-button:active:not(:disabled) { background: #191d21; }
+.t-button:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-hover); }
+.t-button:active:not(:disabled) { background: var(--surface-active); }
 .t-button:disabled { opacity: 0.35; cursor: not-allowed; }
 
 /* A toggle has to look toggled. Without this the Click button gives no
    feedback at all, since its label does not change. */
 .t-button[aria-pressed='true'] {
-  background: #2a3038;
+  background: var(--surface-pressed);
   border-color: var(--ink-dim);
   color: var(--ink);
 }
-.t-button[aria-pressed='true']:hover { background: #313843; }
+.t-button[aria-pressed='true']:hover { background: var(--surface-pressed-hover); }
 
 .timer {
   font-size: 24px;
@@ -320,7 +337,7 @@ button, input, select { font: inherit; }
 
 /* ============================================================== setup ==== */
 .setup {
-  margin-top: 14px;
+  margin-top: var(--s3);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -343,10 +360,10 @@ button, input, select { font: inherit; }
 .setup[open] > summary::before { content: '− '; }
 
 .setup-body {
-  padding: 4px 16px 16px;
+  padding: var(--s1) var(--s4) var(--s4);
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(290px, 1fr));
-  gap: 22px;
+  gap: var(--s6);
 }
 
 .setup-group h3 {
@@ -413,8 +430,8 @@ select {
 .keys {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 14px;
-  margin-top: 14px;
+  gap: var(--s1) var(--s3);
+  margin-top: var(--s3);
   padding: 0 2px;
   font-size: 11px;
   color: var(--ink-dim);
@@ -451,7 +468,7 @@ kbd {
   cursor: pointer;
   transition: background var(--t), border-color var(--t);
 }
-.start-button:hover:not(:disabled) { background: #22262b; border-color: #3d434c; }
+.start-button:hover:not(:disabled) { background: var(--surface-hover); border-color: var(--border-hover); }
 .start-button:disabled { opacity: 0.5; cursor: progress; }
 
 .error {
@@ -510,8 +527,8 @@ kbd {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin-top: 10px;
-  padding: 9px 16px;
+  margin-top: var(--s2);
+  padding: var(--s2) var(--s4);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -543,8 +560,8 @@ kbd {
 
 /* ============================================================== vocal ==== */
 .vocal {
-  margin-top: 10px;
-  padding: 12px 16px 14px;
+  margin-top: var(--s2);
+  padding: var(--s3) var(--s4);
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -580,7 +597,7 @@ kbd {
   border-color: var(--rec);
   color: #fff;
 }
-.t-button.primary:hover:not(:disabled) { background: #ff4f59; border-color: #ff4f59; }
+.t-button.primary:hover:not(:disabled) { background: var(--rec-hover); border-color: var(--rec-hover); }
 
 /* ============================================================== songs ==== */
 .songs-body { grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); }

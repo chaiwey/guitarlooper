@@ -52,7 +52,9 @@ export function bindSongs(looper: Looper): void {
         <span class="song-name"></span>
         <span class="song-meta">${song.trackCount} track${
           song.trackCount === 1 ? '' : 's'
-        } · ${song.loopSeconds.toFixed(2)} s · ${formatWhen(song.savedAt)}</span>
+        } · ${song.loopSeconds.toFixed(2)} s${
+          song.vocalSeconds > 0 ? ` · vocal ${song.vocalSeconds.toFixed(0)} s` : ''
+        } · ${formatWhen(song.savedAt)}</span>
         <button class="t-button song-load">Load</button>
         <button class="t-button song-delete" title="Delete this song">Delete</button>
       `;
@@ -77,6 +79,12 @@ export function bindSongs(looper: Looper): void {
         const button = item.querySelector<HTMLButtonElement>('.song-delete')!;
         if (confirmed) {
           button.textContent = 'Really delete?';
+          // Lapse rather than sitting armed: a button stuck on "Really
+          // delete?" reads as a pending threat to whatever is listed.
+          window.setTimeout(() => {
+            item.classList.remove('confirm-delete');
+            button.textContent = 'Delete';
+          }, 5000);
           return;
         }
         await deleteSong(song.id);
@@ -100,7 +108,10 @@ export function bindSongs(looper: Looper): void {
     try {
       await saveSong(song);
       const megabytes =
-        song.tracks.reduce((total, t) => total + t.pcm.byteLength, 0) / 1024 / 1024;
+        (song.tracks.reduce((total, t) => total + t.pcm.byteLength, 0) +
+          (song.vocal?.pcm.byteLength ?? 0)) /
+        1024 /
+        1024;
       status.textContent = `Saved “${name}” (${megabytes.toFixed(1)} MB).`;
       await refresh();
     } catch (cause) {

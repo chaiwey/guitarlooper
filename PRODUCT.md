@@ -67,6 +67,21 @@ audio, where the playhead is) stops being legible.
 6. **Never hide a destructive action behind a hover.** Clearing a take is
    unrecoverable; it stays visible and deliberate.
 
+## What it grew into
+
+The six-track looper is the instrument; the rest is what it took to make a
+song out of it:
+
+- A **count-in** at a set tempo, which snaps the loop to whole bars so the
+  click cannot drift against it.
+- **Trim from both ends**, because a hand-recorded loop has slack at both, with
+  a seam crossfade so a cut never clicks.
+- **Overdub timing you can predict** — takes wait for the downbeat by default.
+  The retroactive behaviour is still there, but opt-in, because it surprised
+  the user who asked for this.
+- **A vocal take** over the finished backing, auditioned and exported as MP3.
+- **Saved songs**, so a session survives closing the tab.
+
 ## Accessibility
 
 - Track palette validated with the dataviz validator against the lane surface:

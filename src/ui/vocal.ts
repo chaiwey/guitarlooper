@@ -30,8 +30,31 @@ export function bindVocal(looper: Looper): void {
   });
 
   let mix: AudioBuffer | null = null;
+  let mixSignature = '';
   let playing: AudioBufferSourceNode | null = null;
   let busy = false;
+
+  /**
+   * Everything the render depends on.
+   *
+   * Without this the cached mix goes stale: change a track level, mute
+   * something, or trim the loop after auditioning, and both playback and the
+   * exported MP3 would still be the old render.
+   */
+  const signature = (): string => {
+    const snapshot = looper.snapshot();
+    const parts = [
+      snapshot.loopFrames,
+      looper.trim.startSec.toFixed(4),
+      looper.vocal.levelDb,
+      looper.vocal.samples?.length ?? 0,
+    ];
+    for (let i = 0; i < TRACK_COUNT; i++) {
+      const track = snapshot.tracks[i]!;
+      parts.push(`${i}:${track.empty ? 'x' : 'o'}:${track.muted ? 'm' : '.'}:${looper.trackLevelDb(i)}`);
+    }
+    return parts.join('|');
+  };
 
   const setStatus = (text: string) => {
     status.textContent = text;
@@ -39,7 +62,8 @@ export function bindVocal(looper: Looper): void {
 
   /** Render once, then reuse it for both audition and export. */
   const ensureMix = async (): Promise<AudioBuffer | null> => {
-    if (mix) return mix;
+    const current = signature();
+    if (mix && current === mixSignature) return mix;
     const vocal = looper.vocal.samples;
     if (!vocal) return null;
 
@@ -62,6 +86,7 @@ export function bindVocal(looper: Looper): void {
       sampleRate: engine.sampleRate,
       durationFrames: vocal.length,
     });
+    mixSignature = current;
     return mix;
   };
 
@@ -161,6 +186,9 @@ export function bindVocal(looper: Looper): void {
   });
 
   function render(): void {
+    // Anything that changes the mix invalidates an in-flight audition.
+    if (mix && signature() !== mixSignature && playing) stopPlayback();
+
     const { samples, recording } = looper.vocal;
     const has = samples !== null && samples.length > 0;
 

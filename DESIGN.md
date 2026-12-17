@@ -32,7 +32,21 @@ glance — which lane has audio, where the playhead is — harder to find.
 
 | Token | Value | Use |
 |---|---|---|
-| `--rec` | `#f2404a` | record only. Never decoration. |
+| `--rec` | `#f2404a` | the record control and its states (count-in, recording). Never decoration. |
+
+### Interaction surfaces
+
+Hover, active and pressed are tokens, not one-off hexes: `--surface-hover`,
+`--surface-active`, `--surface-pressed`, `--surface-pressed-hover`,
+`--border-hover`.
+
+### Spacing
+
+`--s1` 4px · `--s2` 8px · `--s3` 12px · `--s4` 16px · `--s5` 20px · `--s6` 24px
+
+Governs gaps, section padding and margins. Component-internal padding may still
+be optically tuned — a 21px chip wants 5px, not 4px — and that is deliberate,
+not drift.
 
 ### Track palette
 
@@ -51,6 +65,10 @@ are what get compared):
 | 4 | yellow | `#c98500` |
 | 5 | magenta | `#d55181` |
 | 6 | green | `#008300` |
+
+The vocal is not one of the six, so it gets a seventh hue: violet `#9085e9`,
+validated as a seventh slot against the same lane surface with all checks
+still passing.
 
 **All six fail the all-pairs floors** (magenta↔aqua collapse to ΔE 1.6 under
 deuteranopia). That is acceptable *only* because color is never the sole
@@ -122,3 +140,13 @@ disabled. Track lanes additionally ship: **empty**, **armed**, **recording**,
   change in gain is an audible click.
 
 No page-load choreography. The app loads into a task.
+
+## Later additions
+
+- **Trim bar** under the lanes: Start and End handles. Dragging previews the
+  cut on every waveform with the discarded region dimmed; the rebuild commits
+  on release, because re-deriving six buffers per slider tick is wasted work.
+- **Sing over it**: its own panel below the lanes, vocal waveform in violet.
+  Playback and export share one render, so the audition is the file.
+- **Songs**: a `<details>` panel beside Setup. Destructive delete is a
+  two-press confirm that lapses after 5s rather than sitting armed.

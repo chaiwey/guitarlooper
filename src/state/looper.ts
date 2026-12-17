@@ -737,6 +737,11 @@ export class Looper {
       loopFrames: this.loopFrames,
       recordedFrames: this.recordedFrames,
       tracks,
+      // The vocal is part of the session. Saving the backing but losing the
+      // take you sang over it would be the worst half to keep.
+      vocal: this.vocalSamples
+        ? { pcm: floatToPcm16(this.vocalSamples), levelDb: this.vocalLevel }
+        : null,
     };
   }
 
@@ -753,6 +758,7 @@ export class Looper {
 
     this.stop();
     this.clearAll();
+    // clearAll drops the vocal, so the restore below must come after it.
 
     const ratio = song.sampleRate > 0 ? ctx.sampleRate / song.sampleRate : 1;
     this.bpm = song.bpm;
@@ -768,6 +774,11 @@ export class Looper {
       this.tracks[track.index]?.setLevelDb(track.levelDb);
       if (track.muted) this.muted.add(track.index);
       this.rebuildTrack(track.index);
+    }
+
+    if (song.vocal) {
+      this.vocalSamples = pcm16ToFloat(song.vocal.pcm);
+      this.vocalLevel = song.vocal.levelDb;
     }
 
     this.applyMix();
@@ -821,6 +832,7 @@ export class Looper {
   clearAll(): void {
     this.cancelAutoClose();
     this.cancelCountIn();
+    this.clearVocal();
     for (const track of this.tracks) track.clear();
     this.takeSources = this.takeSources.map(() => null);
     this.loopSamples = this.loopSamples.map(() => null);
