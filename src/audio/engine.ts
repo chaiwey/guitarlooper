@@ -57,6 +57,10 @@ export class AudioEngine {
   private monitorGain: GainNode | null = null;
   /** Everything the tracks play back mixes into this, pre-destination. */
   private loopBus: GainNode | null = null;
+  private masterGain: GainNode | null = null;
+  private limiter: DynamicsCompressorNode | null = null;
+  private masterAnalyser: AnalyserNode | null = null;
+  private masterMeterBuffer: Float32Array<ArrayBuffer> = new Float32Array(0);
 
   private meterBuffer: Float32Array<ArrayBuffer> = new Float32Array(0);
   private chunkListeners = new Set<ChunkListener>();
@@ -119,6 +123,18 @@ export class AudioEngine {
     this.analyser = new AnalyserNode(ctx, { fftSize: 2048, smoothingTimeConstant: 0 });
     this.monitorGain = new GainNode(ctx, { gain: 0 });
     this.loopBus = new GainNode(ctx, { gain: 1 });
+    this.masterGain = new GainNode(ctx, { gain: 1 });
+    this.masterAnalyser = new AnalyserNode(ctx, { fftSize: 2048, smoothingTimeConstant: 0 });
+    // Six tracks peaking near -3 dBFS each would sum well past full scale.
+    // Catching that here beats letting it clip, which is irreversible and ugly.
+    this.limiter = new DynamicsCompressorNode(ctx, {
+      threshold: -3,
+      knee: 0,
+      ratio: 20,
+      attack: 0.002,
+      release: 0.12,
+    });
+    this.masterMeterBuffer = new Float32Array(this.masterAnalyser.fftSize);
 
     this.meterBuffer = new Float32Array(this.analyser.fftSize);
 
@@ -141,7 +157,10 @@ export class AudioEngine {
     this.captureNode.connect(this.analyser);
     this.analyser.connect(this.monitorGain);
     this.monitorGain.connect(ctx.destination);
-    this.loopBus.connect(ctx.destination);
+    this.loopBus.connect(this.masterGain);
+    this.masterGain.connect(this.limiter);
+    this.limiter.connect(this.masterAnalyser);
+    this.masterAnalyser.connect(ctx.destination);
 
     await this.openStream(deviceId);
     await ctx.resume();
@@ -201,6 +220,31 @@ export class AudioEngine {
     const target = this.monitorEnabled ? dbToGain(this.monitorDb) : 0;
     // Ramp, never assign -- a step change in gain is an audible click.
     this.monitorGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.015);
+  }
+
+  setMasterDb(db: number): void {
+    if (!this.ctx || !this.masterGain) return;
+    this.masterGain.gain.setTargetAtTime(dbToGain(db), this.ctx.currentTime, 0.015);
+  }
+
+  /** How much the limiter is pulling down, in dB (negative when active). */
+  get limiterReductionDb(): number {
+    return this.limiter?.reduction ?? 0;
+  }
+
+  /** Post-limiter peak and RMS of the loop mix, both linear. */
+  readMasterLevel(): { peak: number; rms: number } {
+    if (!this.masterAnalyser) return { peak: 0, rms: 0 };
+    this.masterAnalyser.getFloatTimeDomainData(this.masterMeterBuffer);
+    let peak = 0;
+    let sumSquares = 0;
+    for (let i = 0; i < this.masterMeterBuffer.length; i++) {
+      const sample = this.masterMeterBuffer[i]!;
+      const magnitude = Math.abs(sample);
+      if (magnitude > peak) peak = magnitude;
+      sumSquares += sample * sample;
+    }
+    return { peak, rms: Math.sqrt(sumSquares / this.masterMeterBuffer.length) };
   }
 
   setGateEnabled(enabled: boolean): void {

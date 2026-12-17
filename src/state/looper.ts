@@ -16,6 +16,9 @@ import {
 
 export const TRACK_COUNT = 6;
 
+/** Fire the auto-close just past the boundary, so the cycle is fully elapsed. */
+const AUTO_CLOSE_MARGIN_MS = 25;
+
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Scheduling lead. Long enough that the audio thread reliably picks the start
@@ -59,6 +62,8 @@ export class Looper {
   private latencyOffsetFrames = 0;
   /** Guards the async tail of finishTake against a second record press. */
   private finalizing = false;
+  /** Pending auto-close for an overdub, cancelled if you stop it by hand. */
+  private autoCloseTimer: number | null = null;
 
   /** Exposed so calibration can slice the same rolling history. */
   get recorder(): LoopRecorder | null {
@@ -134,6 +139,7 @@ export class Looper {
   toggleRecord(): void {
     if (this.finalizing) return;
     if (this.state === 'recording-master' || this.state === 'recording-track') {
+      this.cancelAutoClose();
       void this.finishTake();
     } else {
       this.beginTake();
@@ -144,8 +150,33 @@ export class Looper {
     const ctx = this.engine.ctx;
     if (!ctx) return;
     this.takeStartFrame = this.engine.currentFrame;
-    this.state = this.hasLoop ? 'recording-track' : 'recording-master';
+
+    if (this.hasLoop) {
+      this.state = 'recording-track';
+      // One-press overdubbing: because capture is retroactive, pressing record
+      // part-way through a cycle still yields that whole cycle. So close
+      // automatically at the boundary rather than making you catch it.
+      const boundary = nextBoundary(
+        ctx.currentTime,
+        this.loopStartTime,
+        this.loopDuration,
+      );
+      const delayMs = (boundary - ctx.currentTime) * 1000 + AUTO_CLOSE_MARGIN_MS;
+      this.autoCloseTimer = window.setTimeout(() => {
+        this.autoCloseTimer = null;
+        void this.finishTake();
+      }, delayMs);
+    } else {
+      this.state = 'recording-master';
+    }
     this.emit();
+  }
+
+  private cancelAutoClose(): void {
+    if (this.autoCloseTimer !== null) {
+      clearTimeout(this.autoCloseTimer);
+      this.autoCloseTimer = null;
+    }
   }
 
   /**
@@ -262,9 +293,14 @@ export class Looper {
   }
 
   stop(): void {
+    this.cancelAutoClose();
     for (const track of this.tracks) track.stop();
     this.state = this.hasLoop ? 'stopped' : 'idle';
     this.emit();
+  }
+
+  setTrackLevelDb(index: number, db: number): void {
+    this.tracks[index]?.setLevelDb(db);
   }
 
   setMuted(index: number, muted: boolean): void {
@@ -299,6 +335,7 @@ export class Looper {
   }
 
   clearAll(): void {
+    this.cancelAutoClose();
     for (const track of this.tracks) track.clear();
     this.takeSamples = this.takeSamples.map(() => null);
     this.soloed.clear();
