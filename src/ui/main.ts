@@ -1,22 +1,25 @@
 import './styles.css';
-import { AudioEngine } from '../audio/engine.ts';
 import { dbToFraction, formatDb, gainToDb } from '../audio/units.ts';
+import { Looper } from '../state/looper.ts';
+import { WaveformLane } from '../viz/waveformLane.ts';
 
 /**
- * Phase 0 -- the signal chain only. No looping yet.
+ * Phase 1 -- record a master loop and play it back.
  *
- * The point of this screen is to prove audio flows and let you set mic distance
- * and trim before any loop logic exists. If the meter doesn't move here, nothing
- * built on top of it can work.
+ * The visual design lands in Phase 4; this screen exists to prove the audio
+ * path is correct. The drift readout is the real instrument here: if phase
+ * error grows over a long run, the scheduling is wrong and nothing stacked on
+ * top of it will stay in time.
  */
 
-const engine = new AudioEngine();
+const looper = new Looper();
+const engine = looper.engine;
 
 const app = document.querySelector<HTMLDivElement>('#app')!;
 app.innerHTML = `
   <div class="app">
     <h1 class="wordmark">guitarlooper</h1>
-    <p class="tagline">Phase 0 — input signal chain</p>
+    <p class="tagline">Phase 1 — master loop</p>
 
     <div class="panel" id="start-panel">
       <h2>Audio</h2>
@@ -28,6 +31,33 @@ app.innerHTML = `
         Wear <b>wired</b> headphones before enabling monitoring — the built-in mic
         plus speakers makes a feedback loop. Bluetooth adds 100–200&nbsp;ms of
         latency and will not work for looping.
+      </div>
+    </div>
+
+    <div class="panel hidden" id="transport-panel">
+      <h2>Transport</h2>
+      <div class="transport">
+        <button id="record" class="rec-button" aria-label="Record">
+          <span class="rec-dot"></span>
+        </button>
+        <button id="play" disabled>Play</button>
+        <button id="stop" disabled>Stop</button>
+        <button id="clear" disabled>Clear</button>
+        <div class="transport-readout">
+          <span id="transport-state">idle</span>
+          <span class="timer" id="loop-timer">0.000s</span>
+        </div>
+      </div>
+      <canvas id="wave" class="wave"></canvas>
+      <div class="status">
+        <span><b>Loop</b> <span id="stat-loop">—</span></span>
+        <span><b>Cycles</b> <span id="stat-cycles">0</span></span>
+        <span><b>Phase drift</b> <span id="stat-drift">—</span></span>
+      </div>
+      <div class="notice info">
+        Press record, play a phrase, press record again to close the loop. Drift
+        is measured against the audio clock across every cycle — it should stay
+        flat, not grow.
       </div>
     </div>
 
@@ -98,6 +128,7 @@ const el = <T extends HTMLElement>(id: string): T =>
 const startButton = el<HTMLButtonElement>('start');
 const startPanel = el<HTMLDivElement>('start-panel');
 const inputPanel = el<HTMLDivElement>('input-panel');
+const transportPanel = el<HTMLDivElement>('transport-panel');
 const gatePanel = el<HTMLDivElement>('gate-panel');
 const monitorPanel = el<HTMLDivElement>('monitor-panel');
 const deviceSelect = el<HTMLSelectElement>('device');
@@ -196,13 +227,13 @@ startButton.addEventListener('click', async () => {
   startButton.disabled = true;
   startButton.textContent = 'Starting…';
   try {
-    await engine.start();
+    await looper.start();
     await refreshDevices();
     updateRateWarning();
     updateStats();
 
     startPanel.classList.add('hidden');
-    for (const panel of [inputPanel, gatePanel, monitorPanel]) {
+    for (const panel of [transportPanel, inputPanel, gatePanel, monitorPanel]) {
       panel.classList.remove('hidden');
     }
 
@@ -227,6 +258,7 @@ startButton.addEventListener('click', async () => {
       gateState.textContent = status.gateOpen ? 'open' : 'closed';
     });
 
+    setupTransport();
     runMeter();
   } catch (error) {
     startButton.disabled = false;
@@ -251,3 +283,117 @@ navigator.mediaDevices?.addEventListener('devicechange', () => {
 window.addEventListener('beforeunload', () => {
   cancelAnimationFrame(meterRaf);
 });
+
+/* ---------------------------------------------------------------- transport */
+
+let wave: WaveformLane | null = null;
+let transportRaf = 0;
+
+/** Wrap-rate measurement. Cycles are detected by the phase resetting, and the
+ *  average measured period is compared against the nominal loop length -- a
+ *  growing error would mean the loop is being rescheduled rather than looped. */
+const drift = { lastPhase: 0, firstWrapTime: 0, wraps: 0, errorMs: 0 };
+
+function resetDrift(): void {
+  drift.lastPhase = 0;
+  drift.firstWrapTime = 0;
+  drift.wraps = 0;
+  drift.errorMs = 0;
+}
+
+function setupTransport(): void {
+  const canvas = el<HTMLCanvasElement>('wave');
+  wave = new WaveformLane(canvas, {
+    color: '#4cc9f0',
+    background: getComputedStyle(document.body).getPropertyValue('--lane').trim() || '#13161c',
+  });
+  window.addEventListener('resize', () => wave?.resize());
+
+  const recordButton = el<HTMLButtonElement>('record');
+  const playButton = el<HTMLButtonElement>('play');
+  const stopButton = el<HTMLButtonElement>('stop');
+  const clearButton = el<HTMLButtonElement>('clear');
+
+  recordButton.addEventListener('click', () => {
+    looper.toggleRecord();
+    if (looper.transportState === 'playing') {
+      wave?.setSamples(looper.samplesForTrack(0));
+      resetDrift();
+    }
+  });
+  playButton.addEventListener('click', () => {
+    resetDrift();
+    looper.play();
+  });
+  stopButton.addEventListener('click', () => looper.stop());
+  clearButton.addEventListener('click', () => {
+    looper.clearAll();
+    wave?.setSamples(null);
+    resetDrift();
+  });
+
+  document.addEventListener('keydown', (event) => {
+    if (event.target instanceof HTMLInputElement) return;
+    if (event.code === 'Space') {
+      event.preventDefault();
+      recordButton.click();
+    } else if (event.code === 'Escape') {
+      looper.stop();
+    }
+  });
+
+  looper.onChange(renderTransport);
+  renderTransport();
+  runTransport();
+}
+
+function renderTransport(): void {
+  const snapshot = looper.snapshot();
+  el('transport-state').textContent = snapshot.state;
+  el<HTMLButtonElement>('play').disabled = !looper.hasLoop || snapshot.state === 'playing';
+  el<HTMLButtonElement>('stop').disabled = snapshot.state !== 'playing';
+  el<HTMLButtonElement>('clear').disabled = !looper.hasLoop;
+  el('record').classList.toggle(
+    'recording',
+    snapshot.state === 'recording-master' || snapshot.state === 'recording-track',
+  );
+  el('stat-loop').textContent = looper.hasLoop
+    ? `${looper.loopDuration.toFixed(3)} s (${snapshot.loopFrames} frames)`
+    : '—';
+}
+
+function runTransport(): void {
+  const ctx = engine.ctx;
+  const state = looper.transportState;
+
+  if (ctx && looper.hasLoop && state === 'playing') {
+    const phase = looper.playheadSeconds();
+    const duration = looper.loopDuration;
+
+    if (phase < drift.lastPhase) {
+      drift.wraps++;
+      if (drift.wraps === 1) drift.firstWrapTime = ctx.currentTime - phase;
+      else {
+        const measured =
+          (ctx.currentTime - phase - drift.firstWrapTime) / (drift.wraps - 1);
+        drift.errorMs = (measured - duration) * 1000;
+      }
+    }
+    drift.lastPhase = phase;
+
+    el('loop-timer').textContent = `${phase.toFixed(3)}s`;
+    el('stat-cycles').textContent = String(drift.wraps);
+    el('stat-drift').textContent =
+      drift.wraps > 1 ? `${drift.errorMs >= 0 ? '+' : ''}${drift.errorMs.toFixed(4)} ms/cycle` : '—';
+    wave?.drawFrame(duration > 0 ? phase / duration : null);
+  } else if (state === 'recording-master' || state === 'recording-track') {
+    el('loop-timer').textContent = 'recording';
+    wave?.drawFrame(null);
+  } else {
+    wave?.drawFrame(null);
+  }
+
+  transportRaf = requestAnimationFrame(runTransport);
+}
+
+window.addEventListener('beforeunload', () => cancelAnimationFrame(transportRaf));

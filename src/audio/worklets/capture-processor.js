@@ -59,12 +59,32 @@ class CaptureProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (event) => this.handleMessage(event.data);
   }
 
+  /**
+   * Post whatever is in the batch, however short.
+   *
+   * Without this, up to BATCH_FRAMES-1 frames (~46 ms) sit in a partial batch
+   * that never reaches the main thread, so every recording loses its tail.
+   */
+  flushBatch() {
+    if (this.batchOffset === 0) return;
+    const samples = this.batch.slice(0, this.batchOffset);
+    this.port.postMessage(
+      { type: 'audio', samples, startFrame: this.batchStartFrame },
+      [samples.buffer],
+    );
+    this.batchOffset = 0;
+  }
+
   handleMessage(msg) {
     switch (msg.type) {
       case 'setCapturing':
+        if (!msg.value && this.capturing) this.flushBatch();
         // Drop a partial batch so a new capture never inherits stale audio.
         if (msg.value && !this.capturing) this.batchOffset = 0;
         this.capturing = msg.value;
+        break;
+      case 'flush':
+        this.flushBatch();
         break;
       case 'setGateEnabled':
         this.gateEnabled = msg.value;

@@ -145,6 +145,10 @@ export class AudioEngine {
 
     await this.openStream(deviceId);
     await ctx.resume();
+
+    // Capture runs from the moment audio starts, not from the record press, so
+    // takes can be sliced retroactively and shifted back for latency.
+    this.setCapturing(true);
   }
 
   private async openStream(deviceId?: string): Promise<void> {
@@ -209,6 +213,17 @@ export class AudioEngine {
 
   setCapturing(capturing: boolean): void {
     this.captureNode?.port.postMessage({ type: 'setCapturing', value: capturing });
+  }
+
+  /** Force out the in-progress partial batch so a take's tail is available. */
+  flushCapture(): void {
+    this.captureNode?.port.postMessage({ type: 'flush' });
+  }
+
+  /** Current position on the audio thread's frame clock. */
+  get currentFrame(): number {
+    if (!this.ctx) return 0;
+    return Math.round(this.ctx.currentTime * this.ctx.sampleRate);
   }
 
   onChunk(listener: ChunkListener): () => void {
