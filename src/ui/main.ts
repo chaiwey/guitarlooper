@@ -1,5 +1,9 @@
 import './styles.css';
-import { buildChirp, findCorrelationPeak } from '../audio/latency.ts';
+import {
+  buildChirp,
+  findCorrelationPeak,
+  loadStoredOffsetMs,
+} from '../audio/latency.ts';
 import { dbToFraction, formatDb, gainToDb } from '../audio/units.ts';
 import { Looper, TRACK_COUNT } from '../state/looper.ts';
 import { bindSetup } from './setup.ts';
@@ -65,6 +69,15 @@ app.innerHTML = `
           <span id="meta-loop">no loop</span>
         </div>
         <div class="timer"><span id="timer">0.000</span><span class="unit">s</span></div>
+      </div>
+
+      <div class="nudge hidden" id="calibrate-nudge">
+        <span>
+          <b>Latency isn't calibrated yet.</b> Until it is, stacked parts land
+          behind the beat — it sounds like your playing, but it isn't.
+        </span>
+        <button class="t-button" id="nudge-go">Calibrate</button>
+        <button class="t-button" id="nudge-dismiss" title="Hide this">Later</button>
       </div>
 
       <div class="lanes" id="lanes"></div>
@@ -257,6 +270,7 @@ el<HTMLButtonElement>('start').addEventListener('click', async () => {
     bindVocal(looper);
     bindVocalLevel();
     bindSongs(looper);
+    bindCalibrateNudge();
     looper.onChange(render);
     render();
     tick();
@@ -531,4 +545,38 @@ function bindVocalLevel(): void {
   };
   slider.addEventListener('input', apply);
   apply();
+}
+
+/**
+ * First-run nudge.
+ *
+ * An uncalibrated visitor records, stacks a part, hears it land late, and
+ * concludes the app is broken -- when the fix is one button two panels down.
+ * Worth surfacing once; dismissible, and never shown again once calibrated.
+ */
+function bindCalibrateNudge(): void {
+  const DISMISSED = 'guitarlooper.calibrateNudgeDismissed';
+  const nudge = el<HTMLDivElement>('calibrate-nudge');
+
+  const update = () => {
+    const calibrated = loadStoredOffsetMs() !== null;
+    const dismissed = localStorage.getItem(DISMISSED) === '1';
+    nudge.classList.toggle('hidden', calibrated || dismissed);
+  };
+
+  el('nudge-go').addEventListener('click', () => {
+    const setup = el<HTMLDetailsElement>('setup');
+    setup.open = true;
+    setup.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el('calibrate').focus();
+  });
+
+  el('nudge-dismiss').addEventListener('click', () => {
+    localStorage.setItem(DISMISSED, '1');
+    update();
+  });
+
+  // Clears itself the moment a calibration lands.
+  looper.onChange(update);
+  update();
 }

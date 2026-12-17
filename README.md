@@ -101,6 +101,26 @@ A few decisions that are load-bearing:
 timing arithmetic, retroactive slicing, trim and crossfade, the mixer's
 mute/solo rules, PCM round-tripping, and the latency correlator.
 
+## Deploying
+
+It is a static site — `npm run build` writes `dist/`, and that is the whole
+thing. On Cloudflare Pages: connect the repo, build command `npm run build`,
+output directory `dist`. No server, no environment variables, no database.
+
+**HTTPS is required** for microphone access. Pages provides it; `localhost` is
+the only origin browsers exempt, so a plain-HTTP host would silently break the
+mic.
+
+Two things are worth knowing before you share the link:
+
+- **Songs do not travel.** They live in IndexedDB, which is scoped to the
+  origin. Your recordings on `localhost:5180` will not appear on a deployed
+  copy, and nothing you record is ever uploaded anywhere — there is no server
+  to upload to. Visitors get their own empty storage and cannot see your music.
+  To share a song, export the MP3.
+- **Latency is per-origin too**, since the calibration lives in localStorage.
+  Recalibrate once on the deployed site.
+
 ## Known limits
 
 - Round-trip latency on a built-in mic lands around 50–60 ms. Playable, but not

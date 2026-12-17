@@ -1,5 +1,3 @@
-import { Mp3Encoder } from '@breezystack/lamejs';
-
 /**
  * Rendering the finished thing: backing loop plus vocal, mixed to one buffer.
  *
@@ -104,6 +102,9 @@ export async function encodeMp3(
   bitrateKbps = 192,
   onProgress?: (fraction: number) => void,
 ): Promise<Blob> {
+  // Loaded on demand: the encoder is the bulk of the bundle and most visits
+  // never export. Keeps the initial load to the app itself.
+  const { Mp3Encoder } = await import('@breezystack/lamejs');
   const encoder = new Mp3Encoder(1, sampleRate, bitrateKbps);
   const chunks: Uint8Array[] = [];
 
