@@ -130,6 +130,10 @@ export class TrackLane {
         : '';
   }
 
+  setTrimPreview(position: number | null): void {
+    this.waveform.setTrimPreview(position);
+  }
+
   drawFrame(position: number | null): void {
     this.waveform.drawFrame(position);
   }

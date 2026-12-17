@@ -1,4 +1,6 @@
 import { AudioEngine } from '../audio/engine.ts';
+import { buildLoopBuffer, quantizeToBars } from '../audio/loopEdit.ts';
+import { Metronome } from '../audio/metronome.ts';
 import { LoopRecorder } from '../audio/recorder.ts';
 import { LoopTrack } from '../audio/track.ts';
 import {
@@ -6,18 +8,17 @@ import {
   nextBoundary,
   overdubWindow,
   phaseAt,
+  secondsToFrames,
   type TransportState,
 } from '../audio/transport.ts';
 
 /**
- * Transport and track state. Owns the engine, the rolling recorder, and the
- * tracks; the UI reads from here and never touches audio objects directly.
+ * Transport and track state. Owns the engine, the rolling recorder, the
+ * metronome and the tracks; the UI reads from here and never touches audio
+ * objects directly.
  */
 
 export const TRACK_COUNT = 6;
-
-/** Fire the auto-close just past the boundary, so the cycle is fully elapsed. */
-const AUTO_CLOSE_MARGIN_MS = 25;
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -25,17 +26,35 @@ const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
  *  up, short enough to be imperceptible at the loop seam. */
 const SCHEDULE_LOOKAHEAD_SEC = 0.02;
 
+/** Fire the auto-close just past the boundary, so the cycle is fully elapsed. */
+const AUTO_CLOSE_MARGIN_MS = 25;
+
+/** Lead-in before the first count-in click, so scheduling is never late. */
+const COUNT_IN_LEAD_SEC = 0.12;
+
+/**
+ * Captured past the end of every take.
+ *
+ * The seam crossfade needs the audio that comes *after* the loop point -- it
+ * is the natural continuation of the loop's end, which is what makes the wrap
+ * sound continuous. Without this surplus there is nothing to fade into.
+ */
+const TAKE_HEADROOM_SEC = 0.15;
+
+/** A loop can never be trimmed below this -- shorter is not a loop. */
+export const MIN_LOOP_SEC = 0.25;
+
 export interface LooperSnapshot {
   state: TransportState;
   armedTrack: number;
   loopFrames: number;
   loopSeconds: number;
+  countInBeat: number;
   tracks: {
     index: number;
     empty: boolean;
     muted: boolean;
     soloed: boolean;
-    peaks: Float32Array | null;
   }[];
 }
 
@@ -43,6 +62,7 @@ export class Looper {
   readonly engine = new AudioEngine();
 
   private recorderInstance: LoopRecorder | null = null;
+  private metronome: Metronome | null = null;
   private tracks: LoopTrack[] = [];
   private listeners = new Set<() => void>();
 
@@ -50,38 +70,41 @@ export class Looper {
   private armedTrack = 0;
   private soloed = new Set<number>();
 
-  /** Length of the master loop in frames. Set by the first recording. */
+  /** Active loop length in frames. Trimming changes this; takes do not move. */
   private loopFrames = 0;
+  /** Longest take held, which is the ceiling for un-trimming. */
+  private recordedFrames = 0;
   /** AudioContext time of loop phase zero. */
   private loopStartTime = 0;
   /** Frame at which the in-progress take began. */
   private takeStartFrame = 0;
-  /** Samples of each track's last take, kept for redrawing waveforms. */
-  private takeSamples: (Float32Array | null)[] = [];
-  /** Round-trip latency compensation, in frames. See audio/latency.ts. */
-  private latencyOffsetFrames = 0;
-  /** Guards the async tail of finishTake against a second record press. */
-  private finalizing = false;
-  /** Pending auto-close for an overdub, cancelled if you stop it by hand. */
-  private autoCloseTimer: number | null = null;
 
-  /** Exposed so calibration can slice the same rolling history. */
+  /** Raw takes, captured with headroom past the loop end for the crossfade. */
+  private takeSources: (Float32Array | null)[] = [];
+  /** Built loop buffers, trimmed and crossfaded. What you see and hear. */
+  private loopSamples: (Float32Array | null)[] = [];
+
+  private latencyOffsetFrames = 0;
+  private finalizing = false;
+  private autoCloseTimer: number | null = null;
+  private countInTimer: number | null = null;
+
+  private bpm = 90;
+  private beatsPerBar = 4;
+  private countInBeats = 0;
+  private clickEnabled = false;
+  private countInStartedAt = 0;
+  /** Set when a count-in established a tempo, so the loop snaps to bars. */
+  private barLocked = false;
+
+  /* ------------------------------------------------------------ getters */
+
   get recorder(): LoopRecorder | null {
     return this.recorderInstance;
   }
 
   get transportState(): TransportState {
     return this.state;
-  }
-
-  get latencyOffsetMs(): number {
-    return this.sampleRate > 0
-      ? (this.latencyOffsetFrames / this.sampleRate) * 1000
-      : 0;
-  }
-
-  setLatencyOffsetMs(ms: number): void {
-    this.latencyOffsetFrames = Math.round((ms / 1000) * this.sampleRate);
   }
 
   get sampleRate(): number {
@@ -96,18 +119,47 @@ export class Looper {
     return this.loopFrames > 0;
   }
 
+  get phaseZeroTime(): number {
+    return this.loopStartTime;
+  }
+
+  get latencyOffsetMs(): number {
+    return this.sampleRate > 0 ? (this.latencyOffsetFrames / this.sampleRate) * 1000 : 0;
+  }
+
+  /** Trim bounds in seconds: how short, and how long, the loop may be set. */
+  get trimRange(): { min: number; max: number } {
+    return {
+      min: MIN_LOOP_SEC,
+      max: this.recordedFrames > 0 ? this.recordedFrames / this.sampleRate : 0,
+    };
+  }
+
+  get tempo(): { bpm: number; beatsPerBar: number; countInBeats: number; click: boolean } {
+    return {
+      bpm: this.bpm,
+      beatsPerBar: this.beatsPerBar,
+      countInBeats: this.countInBeats,
+      click: this.clickEnabled,
+    };
+  }
+
+  /* -------------------------------------------------------------- setup */
+
   async start(deviceId?: string): Promise<void> {
     await this.engine.start(deviceId);
     const ctx = this.engine.ctx!;
 
     this.recorderInstance = new LoopRecorder(ctx.sampleRate);
     this.engine.onChunk((chunk) => this.recorderInstance?.push(chunk));
+    this.metronome = new Metronome(ctx, ctx.destination);
 
     this.tracks = Array.from(
       { length: TRACK_COUNT },
       (_, i) => new LoopTrack(ctx, i, this.engine.playbackDestination),
     );
-    this.takeSamples = Array.from({ length: TRACK_COUNT }, () => null);
+    this.takeSources = Array.from({ length: TRACK_COUNT }, () => null);
+    this.loopSamples = Array.from({ length: TRACK_COUNT }, () => null);
     this.emit();
   }
 
@@ -120,7 +172,48 @@ export class Looper {
     for (const listener of this.listeners) listener();
   }
 
-  /** Phase within the current cycle in seconds, for driving the playhead. */
+  /* ------------------------------------------------------------- tempo */
+
+  setBpm(bpm: number): void {
+    this.bpm = Math.max(30, Math.min(300, bpm));
+    this.emit();
+  }
+
+  setBeatsPerBar(beats: number): void {
+    this.beatsPerBar = Math.max(1, Math.min(12, beats));
+    this.emit();
+  }
+
+  setCountInBeats(beats: number): void {
+    this.countInBeats = Math.max(0, beats);
+    this.emit();
+  }
+
+  setClickEnabled(enabled: boolean): void {
+    this.clickEnabled = enabled;
+    if (!enabled) this.metronome?.stop();
+    else if (this.state === 'playing') this.startClickWithLoop();
+    this.emit();
+  }
+
+  /** Which beat of the count-in is sounding, 1-based. 0 when not counting. */
+  countInBeat(): number {
+    const ctx = this.engine.ctx;
+    if (!ctx || this.state !== 'counting-in') return 0;
+    const elapsed = ctx.currentTime - this.countInStartedAt;
+    return Math.max(1, Math.min(this.countInBeats, Math.floor(elapsed / (60 / this.bpm)) + 1));
+  }
+
+  /** Lock the click to the loop grid so the two cannot drift apart. */
+  private startClickWithLoop(): void {
+    const ctx = this.engine.ctx;
+    if (!ctx || !this.metronome || !this.clickEnabled || !this.hasLoop) return;
+    const next = nextBoundary(ctx.currentTime, this.loopStartTime, this.loopDuration);
+    this.metronome.start(next, this.bpm, this.beatsPerBar, null);
+  }
+
+  /* ---------------------------------------------------------- transport */
+
   playheadSeconds(): number {
     const ctx = this.engine.ctx;
     if (!ctx || !this.hasLoop || this.state === 'stopped' || this.state === 'idle') {
@@ -135,9 +228,14 @@ export class Looper {
     this.emit();
   }
 
-  /** Record button. Begins a take, or ends the one in progress. */
   toggleRecord(): void {
     if (this.finalizing) return;
+    if (this.state === 'counting-in') {
+      this.cancelCountIn();
+      this.state = this.hasLoop ? 'playing' : 'idle';
+      this.emit();
+      return;
+    }
     if (this.state === 'recording-master' || this.state === 'recording-track') {
       this.cancelAutoClose();
       void this.finishTake();
@@ -149,25 +247,57 @@ export class Looper {
   private beginTake(): void {
     const ctx = this.engine.ctx;
     if (!ctx) return;
-    this.takeStartFrame = this.engine.currentFrame;
 
     if (this.hasLoop) {
       this.state = 'recording-track';
+      this.takeStartFrame = this.engine.currentFrame;
       // One-press overdubbing: because capture is retroactive, pressing record
       // part-way through a cycle still yields that whole cycle. So close
       // automatically at the boundary rather than making you catch it.
-      const boundary = nextBoundary(
-        ctx.currentTime,
-        this.loopStartTime,
-        this.loopDuration,
-      );
+      const boundary = nextBoundary(ctx.currentTime, this.loopStartTime, this.loopDuration);
       const delayMs = (boundary - ctx.currentTime) * 1000 + AUTO_CLOSE_MARGIN_MS;
       this.autoCloseTimer = window.setTimeout(() => {
         this.autoCloseTimer = null;
         void this.finishTake();
       }, delayMs);
+      this.emit();
+      return;
+    }
+
+    // First take. With a count-in, the take begins on the downbeat after the
+    // count, and the tempo it establishes snaps the loop to whole bars.
+    if (this.countInBeats > 0 && this.metronome) {
+      const startAt = ctx.currentTime + COUNT_IN_LEAD_SEC;
+      const beatDuration = 60 / this.bpm;
+      const downbeat = startAt + this.countInBeats * beatDuration;
+
+      this.countInStartedAt = startAt;
+      this.barLocked = true;
+      this.takeStartFrame = secondsToFrames(downbeat, ctx.sampleRate);
+      this.state = 'counting-in';
+      // Keep clicking through the take when the click is on, else stop at the
+      // downbeat.
+      this.metronome.start(
+        startAt,
+        this.bpm,
+        this.beatsPerBar,
+        this.clickEnabled ? null : this.countInBeats,
+      );
+      this.countInTimer = window.setTimeout(
+        () => {
+          this.countInTimer = null;
+          this.state = 'recording-master';
+          this.emit();
+        },
+        (downbeat - ctx.currentTime) * 1000,
+      );
     } else {
+      this.barLocked = false;
+      this.takeStartFrame = this.engine.currentFrame;
       this.state = 'recording-master';
+      if (this.clickEnabled && this.metronome) {
+        this.metronome.start(ctx.currentTime, this.bpm, this.beatsPerBar, null);
+      }
     }
     this.emit();
   }
@@ -179,14 +309,21 @@ export class Looper {
     }
   }
 
+  private cancelCountIn(): void {
+    if (this.countInTimer !== null) {
+      clearTimeout(this.countInTimer);
+      this.countInTimer = null;
+    }
+    this.metronome?.stop();
+  }
+
   /**
    * Close the take and start it looping.
    *
-   * Latency compensation reads the take from `latencyOffsetFrames` *later* in
+   * Latency compensation reads the take from `latencyOffsetFrames` later in
    * the capture history, which places the audio that much earlier in the
-   * resulting buffer. That audio is still in flight when the button is
-   * pressed, so this waits for it to arrive before slicing -- which is why
-   * this is async.
+   * buffer. That audio is still in flight when the button is pressed, so this
+   * waits for it -- along with the headroom the seam crossfade needs.
    */
   private async finishTake(): Promise<void> {
     const ctx = this.engine.ctx;
@@ -198,25 +335,27 @@ export class Looper {
       const isMaster = this.state === 'recording-master';
       const offset = this.latencyOffsetFrames;
       const stopFrame = this.engine.currentFrame;
+      const sampleRate = ctx.sampleRate;
+      const headroom = Math.round(TAKE_HEADROOM_SEC * sampleRate);
 
-      // Phase zero is anchored to the moment of the press, not to whenever this
-      // async work happens to finish, so the loop stays in time regardless.
-      const anchorTime = framesToSeconds(stopFrame, ctx.sampleRate);
+      let startFrame: number;
+      let length: number;
 
-      let startFrame = this.takeStartFrame + offset;
-      let length = stopFrame - this.takeStartFrame;
-
-      if (!isMaster) {
-        // An overdub must be cut on the loop grid, not at the moment the button
-        // was pressed: buffer offset 0 has to be loop phase 0, or the take plays
-        // back rotated against the master by however far into the cycle you
-        // happened to stop. Take the last cycle that has fully elapsed.
-        const stopTime = framesToSeconds(stopFrame, ctx.sampleRate);
+      if (isMaster) {
+        startFrame = this.takeStartFrame + offset;
+        length = stopFrame - this.takeStartFrame;
+        if (this.barLocked) {
+          // A loop of whole bars keeps the click locked to it forever. This can
+          // round up, in which case we wait for the bar to finish -- which is
+          // what you wanted anyway.
+          length = quantizeToBars(length, this.bpm, this.beatsPerBar, sampleRate);
+        }
+      } else {
         const window = overdubWindow(
-          stopTime,
+          framesToSeconds(stopFrame, sampleRate),
           this.loopStartTime,
           this.loopDuration,
-          ctx.sampleRate,
+          sampleRate,
           offset,
         );
         if (!window) {
@@ -234,40 +373,47 @@ export class Looper {
         return;
       }
 
-      // Wait for the compensated tail, which has not been captured yet.
-      const waitMs = (offset / ctx.sampleRate) * 1000 + 30;
+      // Wait for everything we intend to read: the compensated tail, the
+      // crossfade headroom, and any bar we rounded up to.
+      const needUntilFrame = startFrame + length + headroom;
+      const waitMs = Math.max(
+        0,
+        ((needUntilFrame - this.engine.currentFrame) / sampleRate) * 1000 + 30,
+      );
       if (waitMs > 0) await delay(waitMs);
       this.engine.flushCapture();
       await delay(15);
 
-      const slice = recorder.slice(startFrame, startFrame + length);
+      const slice = recorder.slice(startFrame, startFrame + length + headroom);
       if (!slice) {
         this.state = this.hasLoop ? 'playing' : 'idle';
         this.emit();
         return;
       }
 
-      const buffer = ctx.createBuffer(1, slice.samples.length, ctx.sampleRate);
-      buffer.copyToChannel(slice.samples, 0);
-
       const track = this.tracks[this.armedTrack];
       if (!track) return;
-      track.setBuffer(buffer);
-      this.takeSamples[this.armedTrack] = slice.samples;
+
+      this.takeSources[this.armedTrack] = slice.samples;
 
       if (isMaster) {
-        this.loopFrames = slice.samples.length;
-        this.loopStartTime = anchorTime;
+        this.loopFrames = length;
+        // The musical length, NOT length + headroom. The headroom stays
+        // reserved as crossfade material, so there is always something to
+        // fade into even at full length.
+        this.recordedFrames = length;
+        this.loopStartTime = framesToSeconds(stopFrame, sampleRate);
       }
 
-      // Playback necessarily starts after the anchor, so enter at the phase the
-      // loop has already reached rather than restarting it from zero.
+      this.rebuildTrack(this.armedTrack);
+
       const when = ctx.currentTime + SCHEDULE_LOOKAHEAD_SEC;
       const entryPhase = phaseAt(when, this.loopStartTime, this.loopDuration);
       track.start(when, entryPhase);
       if (isMaster) this.startOtherTracks(when, entryPhase);
 
       this.state = 'playing';
+      if (this.clickEnabled) this.startClickWithLoop();
       this.emit();
     } finally {
       this.finalizing = false;
@@ -281,6 +427,72 @@ export class Looper {
     }
   }
 
+  /* --------------------------------------------------------------- trim */
+
+  /**
+   * Set the loop length, in seconds.
+   *
+   * Every track is rebuilt from its raw take at the new length, with the
+   * surplus crossfaded into the head so the wrap stays seamless. Phase zero is
+   * re-anchored to now and playback restarts from the top: a length change
+   * redefines what a cycle means, and hearing it from the start is how you
+   * judge the trim.
+   */
+  setLoopSeconds(seconds: number): void {
+    const ctx = this.engine.ctx;
+    if (!ctx || this.recordedFrames <= 0) return;
+
+    const frames = Math.round(
+      Math.max(
+        MIN_LOOP_SEC * ctx.sampleRate,
+        Math.min(seconds * ctx.sampleRate, this.recordedFrames),
+      ),
+    );
+    if (frames === this.loopFrames) return;
+
+    this.loopFrames = frames;
+    for (let index = 0; index < TRACK_COUNT; index++) this.rebuildTrack(index);
+
+    const wasPlaying = this.state === 'playing';
+    for (const track of this.tracks) track.stop();
+
+    if (wasPlaying) {
+      this.loopStartTime = ctx.currentTime + SCHEDULE_LOOKAHEAD_SEC;
+      for (const track of this.tracks) {
+        if (!track.isEmpty) track.start(this.loopStartTime, 0);
+      }
+      if (this.clickEnabled) this.startClickWithLoop();
+    }
+    this.emit();
+  }
+
+  /** Rebuild one track's playable buffer from its raw take. */
+  private rebuildTrack(index: number): void {
+    const ctx = this.engine.ctx;
+    const source = this.takeSources[index];
+    const track = this.tracks[index];
+    if (!ctx || !track) return;
+
+    if (!source || this.loopFrames <= 0) {
+      this.loopSamples[index] = null;
+      track.setBuffer(null);
+      return;
+    }
+
+    const samples = buildLoopBuffer(
+      source,
+      this.loopFrames,
+      undefined,
+      ctx.sampleRate,
+    );
+    const buffer = ctx.createBuffer(1, samples.length, ctx.sampleRate);
+    buffer.copyToChannel(samples, 0);
+    this.loopSamples[index] = samples;
+    track.setBuffer(buffer);
+  }
+
+  /* ------------------------------------------------------------ control */
+
   play(): void {
     const ctx = this.engine.ctx;
     if (!ctx || !this.hasLoop || this.state === 'playing') return;
@@ -289,11 +501,14 @@ export class Looper {
       if (!track.isEmpty) track.start(this.loopStartTime, 0);
     }
     this.state = 'playing';
+    if (this.clickEnabled) this.startClickWithLoop();
     this.emit();
   }
 
   stop(): void {
     this.cancelAutoClose();
+    this.cancelCountIn();
+    this.metronome?.stop();
     for (const track of this.tracks) track.stop();
     this.state = this.hasLoop ? 'stopped' : 'idle';
     this.emit();
@@ -325,10 +540,14 @@ export class Looper {
 
   clearTrack(index: number): void {
     this.tracks[index]?.clear();
-    this.takeSamples[index] = null;
+    this.takeSources[index] = null;
+    this.loopSamples[index] = null;
     this.soloed.delete(index);
     if (this.tracks.every((track) => track.isEmpty)) {
       this.loopFrames = 0;
+      this.recordedFrames = 0;
+      this.barLocked = false;
+      this.metronome?.stop();
       this.state = 'idle';
     }
     this.emit();
@@ -336,16 +555,24 @@ export class Looper {
 
   clearAll(): void {
     this.cancelAutoClose();
+    this.cancelCountIn();
     for (const track of this.tracks) track.clear();
-    this.takeSamples = this.takeSamples.map(() => null);
+    this.takeSources = this.takeSources.map(() => null);
+    this.loopSamples = this.loopSamples.map(() => null);
     this.soloed.clear();
     this.loopFrames = 0;
+    this.recordedFrames = 0;
+    this.barLocked = false;
     this.state = 'idle';
     this.emit();
   }
 
   samplesForTrack(index: number): Float32Array | null {
-    return this.takeSamples[index] ?? null;
+    return this.loopSamples[index] ?? null;
+  }
+
+  setLatencyOffsetMs(ms: number): void {
+    this.latencyOffsetFrames = Math.round((ms / 1000) * this.sampleRate);
   }
 
   snapshot(): LooperSnapshot {
@@ -354,19 +581,14 @@ export class Looper {
       armedTrack: this.armedTrack,
       loopFrames: this.loopFrames,
       loopSeconds: this.loopDuration,
+      countInBeat: this.countInBeat(),
       tracks: this.tracks.map((track) => ({
         index: track.index,
         empty: track.isEmpty,
         muted: track.isMuted,
         soloed: this.soloed.has(track.index),
-        peaks: null,
       })),
     };
-  }
-
-  /** Exposed for the drift test: the context time of loop phase zero. */
-  get phaseZeroTime(): number {
-    return this.loopStartTime;
   }
 }
 

@@ -43,6 +43,16 @@ app.innerHTML = `
         <button class="t-button" id="play" disabled>Play</button>
         <button class="t-button" id="stop" disabled>Stop</button>
         <button class="t-button" id="clear" disabled>Clear all</button>
+        <div class="tempo">
+          <label for="bpm">BPM</label>
+          <input type="number" id="bpm" min="30" max="300" step="1" value="90" />
+          <select id="count-in" aria-label="Count-in">
+            <option value="0">No count-in</option>
+            <option value="4">Count 4</option>
+            <option value="8">Count 8</option>
+          </select>
+          <button class="t-button" id="click" aria-pressed="false">Click</button>
+        </div>
         <span class="transport-spacer"></span>
         <div class="transport-meta">
           <span id="meta-state">idle</span>
@@ -52,6 +62,13 @@ app.innerHTML = `
       </div>
 
       <div class="lanes" id="lanes"></div>
+
+      <div class="trim hidden" id="trim-bar">
+        <label for="trim-loop">Loop length</label>
+        <input type="range" id="trim-loop" min="0" max="1" step="0.001" value="1" />
+        <output id="trim-value">—</output>
+        <button class="t-button" id="trim-reset" title="Back to the full take">Full</button>
+      </div>
 
       <div class="keys">
         <span><kbd>space</kbd>record / close</span>
@@ -183,6 +200,8 @@ el<HTMLButtonElement>('start').addEventListener('click', async () => {
     el('main').classList.remove('hidden');
     buildLanes();
     bindTransport();
+    bindTempo();
+    bindTrim();
     bindSetup(looper);
     looper.onChange(render);
     render();
@@ -271,12 +290,18 @@ function render(): void {
   const recording =
     snapshot.state === 'recording-master' || snapshot.state === 'recording-track';
 
-  el('record').classList.toggle('is-recording', recording);
   el<HTMLButtonElement>('play').disabled = !looper.hasLoop || snapshot.state === 'playing';
   el<HTMLButtonElement>('stop').disabled = snapshot.state !== 'playing';
   el<HTMLButtonElement>('clear').disabled = !looper.hasLoop;
 
-  el('meta-state').textContent = recording ? 'recording' : snapshot.state;
+  const counting = snapshot.state === 'counting-in';
+  el('record').classList.toggle('is-recording', recording || counting);
+  document.querySelector('.transport')!.classList.toggle('counting', counting);
+  el('meta-state').textContent = counting
+    ? 'count-in'
+    : recording
+      ? 'recording'
+      : snapshot.state;
   el('meta-loop').textContent = looper.hasLoop
     ? `${looper.loopDuration.toFixed(3)} s loop`
     : 'no loop';
@@ -297,6 +322,8 @@ function render(): void {
       lane.setSamples(samples);
     }
   }
+
+  syncTrim();
 }
 
 const laneSamples: (Float32Array | null)[] = Array.from(
@@ -311,7 +338,13 @@ function tick(): void {
   const position = playing && looper.loopDuration > 0 ? phase / looper.loopDuration : null;
 
   for (const lane of lanes) lane.drawFrame(position);
-  el('timer').textContent = phase.toFixed(3);
+
+  if (looper.transportState === 'counting-in') {
+    const beat = looper.countInBeat();
+    el('timer').textContent = String(looper.tempo.countInBeats - beat + 1);
+  } else {
+    el('timer').textContent = phase.toFixed(3);
+  }
 
   const { peak, rms } = engine.readLevel();
   const meter = el('meter');
@@ -323,3 +356,89 @@ function tick(): void {
 }
 
 window.addEventListener('beforeunload', () => cancelAnimationFrame(rafHandle));
+
+/* ------------------------------------------------------------ tempo & trim */
+
+function bindTempo(): void {
+  const bpm = el<HTMLInputElement>('bpm');
+  const countIn = el<HTMLSelectElement>('count-in');
+  const click = el<HTMLButtonElement>('click');
+
+  bpm.addEventListener('change', () => {
+    looper.setBpm(Number(bpm.value));
+    bpm.value = String(looper.tempo.bpm);
+  });
+  countIn.addEventListener('change', () => looper.setCountInBeats(Number(countIn.value)));
+
+  let clickOn = false;
+  click.addEventListener('click', () => {
+    clickOn = !clickOn;
+    click.setAttribute('aria-pressed', String(clickOn));
+    looper.setClickEnabled(clickOn);
+  });
+}
+
+function bindTrim(): void {
+  const bar = el<HTMLDivElement>('trim-bar');
+  const slider = el<HTMLInputElement>('trim-loop');
+  const readout = el<HTMLOutputElement>('trim-value');
+  const reset = el<HTMLButtonElement>('trim-reset');
+
+  const describe = (seconds: number) => {
+    const { max } = looper.trimRange;
+    const cut = max - seconds;
+    return cut < 0.0005
+      ? `${seconds.toFixed(3)} s`
+      : `${seconds.toFixed(3)} s  (−${(cut * 1000).toFixed(0)} ms)`;
+  };
+
+  // Drag shows the cut live on every waveform; the rebuild happens on release.
+  // Re-deriving six buffers per slider tick would be wasted work, and
+  // restarting playback on every tick would be unusable.
+  slider.addEventListener('input', () => {
+    const seconds = Number(slider.value);
+    readout.textContent = describe(seconds);
+    bar.classList.add('is-dragging');
+    const preview = looper.loopDuration > 0 ? seconds / looper.loopDuration : null;
+    for (const lane of lanes) lane.setTrimPreview(preview);
+  });
+
+  const commit = () => {
+    bar.classList.remove('is-dragging');
+    for (const lane of lanes) lane.setTrimPreview(null);
+    looper.setLoopSeconds(Number(slider.value));
+    syncTrim();
+  };
+  slider.addEventListener('change', commit);
+
+  reset.addEventListener('click', () => {
+    slider.value = String(looper.trimRange.max);
+    commit();
+  });
+}
+
+/** Keep the trim control in step with the loop it is editing. */
+function syncTrim(): void {
+  const bar = el<HTMLDivElement>('trim-bar');
+  const slider = el<HTMLInputElement>('trim-loop');
+  const readout = el<HTMLOutputElement>('trim-value');
+  const { min, max } = looper.trimRange;
+
+  if (max <= 0) {
+    bar.classList.add('hidden');
+    return;
+  }
+  bar.classList.remove('hidden');
+  slider.min = String(min);
+  slider.max = String(max.toFixed(3));
+  slider.step = '0.001';
+  if (!bar.classList.contains('is-dragging')) {
+    slider.value = String(looper.loopDuration);
+    const cut = max - looper.loopDuration;
+    readout.textContent =
+      cut < 0.0005
+        ? `${looper.loopDuration.toFixed(3)} s`
+        : `${looper.loopDuration.toFixed(3)} s  (−${(cut * 1000).toFixed(0)} ms)`;
+  }
+  el<HTMLButtonElement>('trim-reset').disabled = max - looper.loopDuration < 0.0005;
+}

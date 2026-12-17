@@ -25,6 +25,7 @@ export class WaveformLane {
   private readonly offscreenCtx: CanvasRenderingContext2D;
 
   private envelope: PeakEnvelope | null = null;
+  private trimPreview: number | null = null;
   private samples: Float32Array | null = null;
   private options: WaveformLaneOptions;
   private cssWidth = 0;
@@ -87,6 +88,14 @@ export class WaveformLane {
     this.renderEnvelope();
   }
 
+  /**
+   * Show where a pending trim would cut, as a fraction of the current loop.
+   * Deliberately neutral, not red -- red belongs to the record control alone.
+   */
+  setTrimPreview(position: number | null): void {
+    this.trimPreview = position;
+  }
+
   setOptions(options: Partial<WaveformLaneOptions>): void {
     this.options = { ...this.options, ...options };
     this.renderEnvelope();
@@ -127,6 +136,23 @@ export class WaveformLane {
     const { cssWidth: width, cssHeight: height } = this;
     this.ctx.clearRect(0, 0, width, height);
     this.ctx.drawImage(this.offscreen, 0, 0, width, height);
+
+    if (this.trimPreview !== null && this.trimPreview < 1) {
+      const cut = this.trimPreview * width;
+      // Dim what would be discarded, so the cut reads as removal.
+      this.ctx.fillStyle = 'rgba(11, 12, 14, 0.74)';
+      this.ctx.fillRect(cut, 0, width - cut, height);
+
+      this.ctx.save();
+      this.ctx.setLineDash([3, 3]);
+      this.ctx.strokeStyle = 'rgba(233, 234, 236, 0.9)';
+      this.ctx.lineWidth = 1;
+      this.ctx.beginPath();
+      this.ctx.moveTo(Math.round(cut) + 0.5, 0);
+      this.ctx.lineTo(Math.round(cut) + 0.5, height);
+      this.ctx.stroke();
+      this.ctx.restore();
+    }
 
     if (position === null) return;
     const x = Math.round(position * width) + 0.5;

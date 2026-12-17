@@ -141,6 +141,15 @@ button, input, select { font: inherit; }
 .t-button:active:not(:disabled) { background: #191d21; }
 .t-button:disabled { opacity: 0.35; cursor: not-allowed; }
 
+/* A toggle has to look toggled. Without this the Click button gives no
+   feedback at all, since its label does not change. */
+.t-button[aria-pressed='true'] {
+  background: #2a3038;
+  border-color: var(--ink-dim);
+  color: var(--ink);
+}
+.t-button[aria-pressed='true']:hover { background: #313843; }
+
 .timer {
   font-size: 24px;
   font-weight: 500;
@@ -470,3 +479,50 @@ kbd {
   .timer { font-size: 19px; min-width: 88px; }
   .transport-meta { display: none; }
 }
+
+/* Tempo cluster in the transport */
+.tempo { display: flex; align-items: center; gap: 6px; }
+.tempo label { font-size: 11px; color: var(--ink-dim); }
+
+.tempo input[type='number'] {
+  width: 52px;
+  background: var(--surface-raised);
+  color: var(--ink);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  padding: 5px 6px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.tempo select {
+  flex: none;
+  width: auto;
+  padding: 5px 7px;
+  font-size: 12px;
+}
+
+/* Count-in takes over the timer: it is the only thing you need mid-count. */
+.counting .timer { color: var(--rec); }
+
+/* Loop trim */
+.trim {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 10px;
+  padding: 9px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+.trim label { font-size: 11px; color: var(--ink-muted); white-space: nowrap; }
+.trim input[type='range'] { flex: 1; accent-color: var(--ink-dim); }
+.trim output {
+  font-size: 12px;
+  color: var(--ink);
+  min-width: 112px;
+  text-align: right;
+  white-space: nowrap;
+}
+.trim.is-dragging output { color: var(--ink); }
