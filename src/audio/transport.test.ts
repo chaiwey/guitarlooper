@@ -3,6 +3,7 @@ import {
   cycleAt,
   framesToSeconds,
   nextBoundary,
+  overdubWindow,
   phaseAt,
   quantizeToCycles,
   secondsToFrames,
@@ -90,5 +91,49 @@ describe('frame/second conversion', () => {
       expect(phaseAt(now, loopStart, loopDur)).toBeCloseTo(0, 9);
       expect(cycleAt(now, loopStart, loopDur)).toBe(cycle);
     }
+  });
+});
+
+describe('overdubWindow', () => {
+  const SR = 44100;
+  const LOOP = 2; // seconds
+  const ZERO = 10; // loop phase zero at t=10
+
+  it('cuts on the loop grid, not at the moment stop was pressed', () => {
+    // Stop 1.3s into the third cycle. The take must still start on a boundary.
+    const window = overdubWindow(ZERO + 2 * LOOP + 1.3, ZERO, LOOP, SR, 0)!;
+    expect(window.startFrame).toBe(secondsToFrames(ZERO + LOOP, SR));
+    expect(window.length).toBe(secondsToFrames(LOOP, SR));
+  });
+
+  it('gives the same grid start wherever in the cycle you stop', () => {
+    const starts = [0.05, 0.5, 1.0, 1.9].map(
+      (into) => overdubWindow(ZERO + 2 * LOOP + into, ZERO, LOOP, SR, 0)!.startFrame,
+    );
+    expect(new Set(starts).size).toBe(1);
+  });
+
+  it('shifts the window later by the latency offset', () => {
+    const offset = 2560;
+    const plain = overdubWindow(ZERO + 3 * LOOP + 0.4, ZERO, LOOP, SR, 0)!;
+    const shifted = overdubWindow(ZERO + 3 * LOOP + 0.4, ZERO, LOOP, SR, offset)!;
+    expect(shifted.startFrame - plain.startFrame).toBe(offset);
+    expect(shifted.length).toBe(plain.length);
+  });
+
+  it('refuses before a full cycle has elapsed', () => {
+    expect(overdubWindow(ZERO + 0.5, ZERO, LOOP, SR, 0)).toBeNull();
+    expect(overdubWindow(ZERO + 1.99, ZERO, LOOP, SR, 0)).toBeNull();
+  });
+
+  it('takes the most recent complete cycle as cycles accumulate', () => {
+    for (let cycle = 1; cycle < 20; cycle++) {
+      const window = overdubWindow(ZERO + cycle * LOOP + 0.7, ZERO, LOOP, SR, 0)!;
+      expect(window.startFrame).toBe(secondsToFrames(ZERO + (cycle - 1) * LOOP, SR));
+    }
+  });
+
+  it('degrades safely with no loop established', () => {
+    expect(overdubWindow(12, 10, 0, SR, 0)).toBeNull();
   });
 });

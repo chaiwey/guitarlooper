@@ -1,5 +1,13 @@
 import './styles.css';
 import { dbToFraction, formatDb, gainToDb } from '../audio/units.ts';
+import {
+  buildChirp,
+  findCorrelationPeak,
+  loadStoredOffsetMs,
+  measureLoopbackLatency,
+  measureTapLatency,
+  storeOffsetMs,
+} from '../audio/latency.ts';
 import { Looper } from '../state/looper.ts';
 import { WaveformLane } from '../viz/waveformLane.ts';
 
@@ -15,11 +23,22 @@ import { WaveformLane } from '../viz/waveformLane.ts';
 const looper = new Looper();
 const engine = looper.engine;
 
+if (import.meta.env.DEV) {
+  // Verification harness: lets the latency null test drive real internals
+  // rather than a reimplementation of them.
+  (window as unknown as Record<string, unknown>).__dev = {
+    looper,
+    engine,
+    buildChirp,
+    findCorrelationPeak,
+  };
+}
+
 const app = document.querySelector<HTMLDivElement>('#app')!;
 app.innerHTML = `
   <div class="app">
     <h1 class="wordmark">guitarlooper</h1>
-    <p class="tagline">Phase 1 — master loop</p>
+    <p class="tagline">Phase 2 — latency calibration</p>
 
     <div class="panel" id="start-panel">
       <h2>Audio</h2>
@@ -58,6 +77,41 @@ app.innerHTML = `
         Press record, play a phrase, press record again to close the loop. Drift
         is measured against the audio clock across every cycle — it should stay
         flat, not grow.
+      </div>
+    </div>
+
+    <div class="panel hidden" id="latency-panel">
+      <h2>Latency</h2>
+      <div class="row">
+        <label for="offset">Compensation</label>
+        <input type="range" id="offset" min="0" max="250" step="1" value="0" />
+        <output id="offset-value">0 ms</output>
+      </div>
+      <div class="row">
+        <label>Calibrate</label>
+        <button id="calibrate">Speakers (accurate)</button>
+        <button id="calibrate-tap">Tap along (headphones)</button>
+        <span class="pill" id="calibrate-state">not measured</span>
+      </div>
+      <div class="status">
+        <span><b>Measured</b> <span id="stat-rt">—</span></span>
+        <span><b>Spread</b> <span id="stat-spread">—</span></span>
+        <span><b>Confidence</b> <span id="stat-conf">—</span></span>
+      </div>
+      <div class="notice warn">
+        <b>Speakers</b> is the accurate one: take your headphones off, keep the
+        room quiet, and it plays five chirps and listens for them on the mic.
+        About four seconds. It refuses to run if it cannot hear the output, so
+        it will not hand you a wrong number.
+        <br /><br />
+        <b>Tap along</b> works with headphones on: tap the desk on each of eight
+        clicks. It folds in your own timing bias, so prefer speakers when you can.
+      </div>
+      <div class="notice info">
+        Recorded audio always arrives late. Uncorrected, each stacked part lands
+        further behind the beat and it sounds like your playing is off rather
+        than the app. The measured value is saved, so this is a one-time step
+        unless you change audio hardware.
       </div>
     </div>
 
@@ -129,6 +183,7 @@ const startButton = el<HTMLButtonElement>('start');
 const startPanel = el<HTMLDivElement>('start-panel');
 const inputPanel = el<HTMLDivElement>('input-panel');
 const transportPanel = el<HTMLDivElement>('transport-panel');
+const latencyPanel = el<HTMLDivElement>('latency-panel');
 const gatePanel = el<HTMLDivElement>('gate-panel');
 const monitorPanel = el<HTMLDivElement>('monitor-panel');
 const deviceSelect = el<HTMLSelectElement>('device');
@@ -233,7 +288,9 @@ startButton.addEventListener('click', async () => {
     updateStats();
 
     startPanel.classList.add('hidden');
-    for (const panel of [transportPanel, inputPanel, gatePanel, monitorPanel]) {
+    for (const panel of [
+      transportPanel, latencyPanel, inputPanel, gatePanel, monitorPanel,
+    ]) {
       panel.classList.remove('hidden');
     }
 
@@ -259,6 +316,7 @@ startButton.addEventListener('click', async () => {
     });
 
     setupTransport();
+    setupLatency();
     runMeter();
   } catch (error) {
     startButton.disabled = false;
@@ -397,3 +455,85 @@ function runTransport(): void {
 }
 
 window.addEventListener('beforeunload', () => cancelAnimationFrame(transportRaf));
+
+/* ---------------------------------------------------------------- latency */
+
+function setupLatency(): void {
+  const slider = el<HTMLInputElement>('offset');
+  const readout = el<HTMLOutputElement>('offset-value');
+  const button = el<HTMLButtonElement>('calibrate');
+  const state = el<HTMLSpanElement>('calibrate-state');
+
+  const applyOffset = (ms: number, persist: boolean) => {
+    slider.value = String(ms);
+    readout.textContent = `${ms.toFixed(0)} ms`;
+    looper.setLatencyOffsetMs(ms);
+    if (persist) storeOffsetMs(ms);
+  };
+
+  const stored = loadStoredOffsetMs();
+  applyOffset(stored ?? 0, false);
+  if (stored !== null) {
+    state.textContent = 'restored';
+    state.classList.add('open');
+  }
+
+  slider.addEventListener('input', () => {
+    applyOffset(Number(slider.value), true);
+    state.textContent = 'manual';
+    state.classList.remove('open');
+  });
+
+  const tapButton = el<HTMLButtonElement>('calibrate-tap');
+
+  const runCalibration = async (
+    method: typeof measureLoopbackLatency | typeof measureTapLatency,
+    label: string,
+  ) => {
+    const recorder = looper.recorder;
+    if (!recorder) return;
+
+    button.disabled = true;
+    tapButton.disabled = true;
+    state.classList.remove('open');
+    try {
+      const result = await method(engine, recorder, {
+        onProgress: (done, total) => {
+          state.textContent = `${label} ${done}/${total}`;
+        },
+      });
+
+      const spread =
+        result.measurementsMs.length > 1
+          ? Math.max(...result.measurementsMs) - Math.min(...result.measurementsMs)
+          : 0;
+
+      el('stat-rt').textContent = `${result.roundTripMs.toFixed(1)} ms`;
+      el('stat-spread').textContent = `${spread.toFixed(1)} ms`;
+      el('stat-conf').textContent = result.confidence.toFixed(2);
+
+      // A weak or scattered result means it never really heard the chirps.
+      if (result.confidence < 0.3 || result.measurementsMs.length < 3) {
+        state.textContent = 'failed — check speakers';
+      } else if (spread > 15) {
+        state.textContent = 'noisy — retry';
+      } else {
+        applyOffset(Math.round(result.roundTripMs), true);
+        state.textContent = 'calibrated';
+        state.classList.add('open');
+      }
+    } catch (error) {
+      state.textContent = error instanceof Error ? error.message : 'failed';
+    } finally {
+      button.disabled = false;
+      tapButton.disabled = false;
+    }
+  };
+
+  button.addEventListener('click', () =>
+    runCalibration(measureLoopbackLatency, 'measuring'),
+  );
+  tapButton.addEventListener('click', () =>
+    runCalibration(measureTapLatency, 'tap'),
+  );
+}

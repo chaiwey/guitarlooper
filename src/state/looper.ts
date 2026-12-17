@@ -2,9 +2,10 @@ import { AudioEngine } from '../audio/engine.ts';
 import { LoopRecorder } from '../audio/recorder.ts';
 import { LoopTrack } from '../audio/track.ts';
 import {
+  framesToSeconds,
   nextBoundary,
+  overdubWindow,
   phaseAt,
-  quantizeToCycles,
   type TransportState,
 } from '../audio/transport.ts';
 
@@ -14,6 +15,8 @@ import {
  */
 
 export const TRACK_COUNT = 6;
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Scheduling lead. Long enough that the audio thread reliably picks the start
  *  up, short enough to be imperceptible at the loop seam. */
@@ -36,7 +39,7 @@ export interface LooperSnapshot {
 export class Looper {
   readonly engine = new AudioEngine();
 
-  private recorder: LoopRecorder | null = null;
+  private recorderInstance: LoopRecorder | null = null;
   private tracks: LoopTrack[] = [];
   private listeners = new Set<() => void>();
 
@@ -52,9 +55,28 @@ export class Looper {
   private takeStartFrame = 0;
   /** Samples of each track's last take, kept for redrawing waveforms. */
   private takeSamples: (Float32Array | null)[] = [];
+  /** Round-trip latency compensation, in frames. See audio/latency.ts. */
+  private latencyOffsetFrames = 0;
+  /** Guards the async tail of finishTake against a second record press. */
+  private finalizing = false;
+
+  /** Exposed so calibration can slice the same rolling history. */
+  get recorder(): LoopRecorder | null {
+    return this.recorderInstance;
+  }
 
   get transportState(): TransportState {
     return this.state;
+  }
+
+  get latencyOffsetMs(): number {
+    return this.sampleRate > 0
+      ? (this.latencyOffsetFrames / this.sampleRate) * 1000
+      : 0;
+  }
+
+  setLatencyOffsetMs(ms: number): void {
+    this.latencyOffsetFrames = Math.round((ms / 1000) * this.sampleRate);
   }
 
   get sampleRate(): number {
@@ -73,8 +95,8 @@ export class Looper {
     await this.engine.start(deviceId);
     const ctx = this.engine.ctx!;
 
-    this.recorder = new LoopRecorder(ctx.sampleRate);
-    this.engine.onChunk((chunk) => this.recorder?.push(chunk));
+    this.recorderInstance = new LoopRecorder(ctx.sampleRate);
+    this.engine.onChunk((chunk) => this.recorderInstance?.push(chunk));
 
     this.tracks = Array.from(
       { length: TRACK_COUNT },
@@ -110,8 +132,9 @@ export class Looper {
 
   /** Record button. Begins a take, or ends the one in progress. */
   toggleRecord(): void {
+    if (this.finalizing) return;
     if (this.state === 'recording-master' || this.state === 'recording-track') {
-      this.finishTake();
+      void this.finishTake();
     } else {
       this.beginTake();
     }
@@ -125,60 +148,99 @@ export class Looper {
     this.emit();
   }
 
-  private finishTake(): void {
+  /**
+   * Close the take and start it looping.
+   *
+   * Latency compensation reads the take from `latencyOffsetFrames` *later* in
+   * the capture history, which places the audio that much earlier in the
+   * resulting buffer. That audio is still in flight when the button is
+   * pressed, so this waits for it to arrive before slicing -- which is why
+   * this is async.
+   */
+  private async finishTake(): Promise<void> {
     const ctx = this.engine.ctx;
-    const recorder = this.recorder;
+    const recorder = this.recorderInstance;
     if (!ctx || !recorder) return;
 
-    // Push out the partial batch, or the tail of the take is still in the worklet.
-    this.engine.flushCapture();
+    this.finalizing = true;
+    try {
+      const isMaster = this.state === 'recording-master';
+      const offset = this.latencyOffsetFrames;
+      const stopFrame = this.engine.currentFrame;
 
-    const endFrame = this.engine.currentFrame;
-    const isMaster = this.state === 'recording-master';
+      // Phase zero is anchored to the moment of the press, not to whenever this
+      // async work happens to finish, so the loop stays in time regardless.
+      const anchorTime = framesToSeconds(stopFrame, ctx.sampleRate);
 
-    let startFrame = this.takeStartFrame;
-    let length = endFrame - startFrame;
+      let startFrame = this.takeStartFrame + offset;
+      let length = stopFrame - this.takeStartFrame;
 
-    if (!isMaster) {
-      // Later takes snap to whole cycles so they can never drift against track one.
-      length = quantizeToCycles(length, this.loopFrames);
-      startFrame = endFrame - length;
-    }
+      if (!isMaster) {
+        // An overdub must be cut on the loop grid, not at the moment the button
+        // was pressed: buffer offset 0 has to be loop phase 0, or the take plays
+        // back rotated against the master by however far into the cycle you
+        // happened to stop. Take the last cycle that has fully elapsed.
+        const stopTime = framesToSeconds(stopFrame, ctx.sampleRate);
+        const window = overdubWindow(
+          stopTime,
+          this.loopStartTime,
+          this.loopDuration,
+          ctx.sampleRate,
+          offset,
+        );
+        if (!window) {
+          this.state = 'playing';
+          this.emit();
+          return;
+        }
+        startFrame = window.startFrame;
+        length = window.length;
+      }
 
-    if (length <= 0) {
-      this.state = this.hasLoop ? 'playing' : 'idle';
-      this.emit();
-      return;
-    }
+      if (length <= 0) {
+        this.state = this.hasLoop ? 'playing' : 'idle';
+        this.emit();
+        return;
+      }
 
-    const slice = recorder.slice(startFrame, startFrame + length);
-    if (!slice) {
-      this.state = this.hasLoop ? 'playing' : 'idle';
-      this.emit();
-      return;
-    }
+      // Wait for the compensated tail, which has not been captured yet.
+      const waitMs = (offset / ctx.sampleRate) * 1000 + 30;
+      if (waitMs > 0) await delay(waitMs);
+      this.engine.flushCapture();
+      await delay(15);
 
-    const buffer = ctx.createBuffer(1, slice.samples.length, ctx.sampleRate);
-    buffer.copyToChannel(slice.samples, 0);
+      const slice = recorder.slice(startFrame, startFrame + length);
+      if (!slice) {
+        this.state = this.hasLoop ? 'playing' : 'idle';
+        this.emit();
+        return;
+      }
 
-    const track = this.tracks[this.armedTrack];
-    if (!track) return;
-    track.setBuffer(buffer);
-    this.takeSamples[this.armedTrack] = slice.samples;
+      const buffer = ctx.createBuffer(1, slice.samples.length, ctx.sampleRate);
+      buffer.copyToChannel(slice.samples, 0);
 
-    if (isMaster) {
-      this.loopFrames = slice.samples.length;
-      this.loopStartTime = ctx.currentTime + SCHEDULE_LOOKAHEAD_SEC;
-      track.start(this.loopStartTime, 0);
-      this.startOtherTracks(this.loopStartTime, 0);
-    } else {
-      // Enter mid-cycle at the right phase so the new track lands in time.
+      const track = this.tracks[this.armedTrack];
+      if (!track) return;
+      track.setBuffer(buffer);
+      this.takeSamples[this.armedTrack] = slice.samples;
+
+      if (isMaster) {
+        this.loopFrames = slice.samples.length;
+        this.loopStartTime = anchorTime;
+      }
+
+      // Playback necessarily starts after the anchor, so enter at the phase the
+      // loop has already reached rather than restarting it from zero.
       const when = ctx.currentTime + SCHEDULE_LOOKAHEAD_SEC;
-      track.start(when, phaseAt(when, this.loopStartTime, this.loopDuration));
-    }
+      const entryPhase = phaseAt(when, this.loopStartTime, this.loopDuration);
+      track.start(when, entryPhase);
+      if (isMaster) this.startOtherTracks(when, entryPhase);
 
-    this.state = 'playing';
-    this.emit();
+      this.state = 'playing';
+      this.emit();
+    } finally {
+      this.finalizing = false;
+    }
   }
 
   private startOtherTracks(when: number, offset: number): void {

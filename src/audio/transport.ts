@@ -61,3 +61,37 @@ export function quantizeToCycles(
   const cycles = Math.max(1, Math.round(durationFrames / loopFrames));
   return cycles * loopFrames;
 }
+
+export interface OverdubWindow {
+  startFrame: number;
+  length: number;
+}
+
+/**
+ * Frame range to slice for an overdub, compensated for latency.
+ *
+ * An overdub must be cut on the loop grid, not at the moment the button was
+ * pressed: buffer offset 0 has to correspond to loop phase 0, or the take
+ * plays back rotated against the master by however far into the cycle you
+ * happened to stop. This returns the last cycle that has fully elapsed,
+ * shifted later by `offsetFrames` to undo round-trip latency.
+ *
+ * Returns null when no complete cycle has elapsed yet.
+ */
+export function overdubWindow(
+  stopTime: number,
+  loopStartTime: number,
+  loopDur: number,
+  sampleRate: number,
+  offsetFrames: number,
+): OverdubWindow | null {
+  if (loopDur <= 0) return null;
+  const completed = cycleAt(stopTime, loopStartTime, loopDur);
+  if (completed < 1) return null;
+
+  const cycleStart = loopStartTime + (completed - 1) * loopDur;
+  return {
+    startFrame: secondsToFrames(cycleStart, sampleRate) + offsetFrames,
+    length: secondsToFrames(loopDur, sampleRate),
+  };
+}
