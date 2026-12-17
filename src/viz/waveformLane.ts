@@ -11,9 +11,12 @@ import { computePeaks, type PeakEnvelope } from './peaks.ts';
 export interface WaveformLaneOptions {
   color: string;
   background: string;
-  /** Drawn at 25% and desaturated when the track is muted. */
+  /** Drawn faint when the track is muted. */
   muted?: boolean;
 }
+
+/** Vertical breathing room, so a loud take does not touch the lane border. */
+const VERTICAL_PAD = 7;
 
 export class WaveformLane {
   private readonly canvas: HTMLCanvasElement;
@@ -26,6 +29,7 @@ export class WaveformLane {
   private options: WaveformLaneOptions;
   private cssWidth = 0;
   private cssHeight = 0;
+  private observer: ResizeObserver | null = null;
 
   constructor(canvas: HTMLCanvasElement, options: WaveformLaneOptions) {
     this.canvas = canvas;
@@ -40,6 +44,19 @@ export class WaveformLane {
     this.offscreenCtx = offscreenCtx;
 
     this.resize();
+
+    // Drive sizing off the element itself. A one-shot measurement at startup
+    // races layout, and window resize misses container-driven changes.
+    const parent = canvas.parentElement;
+    if (parent && typeof ResizeObserver !== 'undefined') {
+      this.observer = new ResizeObserver(() => this.resize());
+      this.observer.observe(parent);
+    }
+  }
+
+  dispose(): void {
+    this.observer?.disconnect();
+    this.observer = null;
   }
 
   /** Match the backing store to CSS size × devicePixelRatio, or it blurs. */
@@ -83,10 +100,14 @@ export class WaveformLane {
     ctx.fillStyle = this.options.background;
     ctx.fillRect(0, 0, width, height);
 
+    // Even with no audio, a lane should read as a lane.
+    ctx.fillStyle = 'rgba(255,255,255,0.07)';
+    ctx.fillRect(0, Math.round(height / 2), width, 1);
+
     if (!this.envelope) return;
 
     const mid = height / 2;
-    const scale = height / 2 - 1;
+    const scale = Math.max(1, height / 2 - VERTICAL_PAD);
     ctx.globalAlpha = this.options.muted ? 0.25 : 0.9;
     ctx.fillStyle = this.options.color;
 
@@ -109,8 +130,18 @@ export class WaveformLane {
 
     if (position === null) return;
     const x = Math.round(position * width) + 0.5;
-    this.ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+
+    // A bare white hairline disappears against a bright waveform. A dark
+    // backing line gives it an edge to read against on any content.
+    this.ctx.lineWidth = 3;
+    this.ctx.strokeStyle = 'rgba(0,0,0,0.45)';
+    this.ctx.beginPath();
+    this.ctx.moveTo(x, 0);
+    this.ctx.lineTo(x, height);
+    this.ctx.stroke();
+
     this.ctx.lineWidth = 1;
+    this.ctx.strokeStyle = 'rgba(255,255,255,0.95)';
     this.ctx.beginPath();
     this.ctx.moveTo(x, 0);
     this.ctx.lineTo(x, height);
