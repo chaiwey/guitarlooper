@@ -9,6 +9,7 @@
 export type TransportState =
   | 'idle'
   | 'counting-in'
+  | 'waiting'
   | 'recording-master'
   | 'playing'
   | 'stopped'

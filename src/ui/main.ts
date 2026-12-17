@@ -51,6 +51,10 @@ app.innerHTML = `
             <option value="4">Count 4</option>
             <option value="8">Count 8</option>
           </select>
+          <select id="overdub-mode" aria-label="When overdubs record">
+            <option value="next">Overdub: next cycle</option>
+            <option value="current">Overdub: this cycle</option>
+          </select>
           <button class="t-button" id="click" aria-pressed="false">Click</button>
         </div>
         <span class="transport-spacer"></span>
@@ -64,8 +68,14 @@ app.innerHTML = `
       <div class="lanes" id="lanes"></div>
 
       <div class="trim hidden" id="trim-bar">
-        <label for="trim-loop">Loop length</label>
-        <input type="range" id="trim-loop" min="0" max="1" step="0.001" value="1" />
+        <div class="trim-row">
+          <label for="trim-start">Start</label>
+          <input type="range" id="trim-start" min="0" max="1" step="0.001" value="0" />
+        </div>
+        <div class="trim-row">
+          <label for="trim-end">End</label>
+          <input type="range" id="trim-end" min="0" max="1" step="0.001" value="1" />
+        </div>
         <output id="trim-value">—</output>
         <button class="t-button" id="trim-reset" title="Back to the full take">Full</button>
       </div>
@@ -296,12 +306,16 @@ function render(): void {
 
   const counting = snapshot.state === 'counting-in';
   el('record').classList.toggle('is-recording', recording || counting);
+  el('record').classList.toggle('is-armed', snapshot.state === 'waiting');
   document.querySelector('.transport')!.classList.toggle('counting', counting);
+  const waiting = snapshot.state === 'waiting';
   el('meta-state').textContent = counting
     ? 'count-in'
-    : recording
-      ? 'recording'
-      : snapshot.state;
+    : waiting
+      ? 'waiting for downbeat'
+      : recording
+        ? 'recording'
+        : snapshot.state;
   el('meta-loop').textContent = looper.hasLoop
     ? `${looper.loopDuration.toFixed(3)} s loop`
     : 'no loop';
@@ -343,6 +357,8 @@ function tick(): void {
   if (looper.transportState === 'counting-in') {
     const beat = looper.countInBeat();
     el('timer').textContent = String(looper.tempo.countInBeats - beat + 1);
+  } else if (looper.transportState === 'waiting') {
+    el('timer').textContent = looper.secondsUntilTakeStart().toFixed(3);
   } else {
     el('timer').textContent = phase.toFixed(3);
   }
@@ -371,6 +387,11 @@ function bindTempo(): void {
   });
   countIn.addEventListener('change', () => looper.setCountInBeats(Number(countIn.value)));
 
+  const overdub = el<HTMLSelectElement>('overdub-mode');
+  overdub.addEventListener('change', () =>
+    looper.setOverdubMode(overdub.value === 'current' ? 'current' : 'next'),
+  );
+
   let clickOn = false;
   click.addEventListener('click', () => {
     clickOn = !clickOn;
@@ -381,65 +402,76 @@ function bindTempo(): void {
 
 function bindTrim(): void {
   const bar = el<HTMLDivElement>('trim-bar');
-  const slider = el<HTMLInputElement>('trim-loop');
+  const startSlider = el<HTMLInputElement>('trim-start');
+  const endSlider = el<HTMLInputElement>('trim-end');
   const readout = el<HTMLOutputElement>('trim-value');
   const reset = el<HTMLButtonElement>('trim-reset');
 
-  const describe = (seconds: number) => {
-    const { max } = looper.trimRange;
-    const cut = max - seconds;
-    return cut < 0.0005
-      ? `${seconds.toFixed(3)} s`
-      : `${seconds.toFixed(3)} s  (−${(cut * 1000).toFixed(0)} ms)`;
-  };
-
-  // Drag shows the cut live on every waveform; the rebuild happens on release.
-  // Re-deriving six buffers per slider tick would be wasted work, and
-  // restarting playback on every tick would be unusable.
-  slider.addEventListener('input', () => {
-    const seconds = Number(slider.value);
-    readout.textContent = describe(seconds);
+  // Live preview on every waveform while dragging; the rebuild happens on
+  // release. Re-deriving six buffers per slider tick would be wasted work,
+  // and restarting playback on every tick would be unusable.
+  const preview = () => {
+    const take = looper.trim.takeSeconds;
+    if (take <= 0) return;
+    const from = Number(startSlider.value);
+    const to = Number(endSlider.value);
     bar.classList.add('is-dragging');
-    const preview = looper.loopDuration > 0 ? seconds / looper.loopDuration : null;
-    for (const lane of lanes) lane.setTrimPreview(preview);
-  });
+    readout.textContent = describeTrim(from, to, take);
+    for (const lane of lanes) lane.setTrimPreview({ start: from / take, end: to / take });
+  };
 
   const commit = () => {
     bar.classList.remove('is-dragging');
     for (const lane of lanes) lane.setTrimPreview(null);
-    looper.setLoopSeconds(Number(slider.value));
+    looper.setLoopBounds(Number(startSlider.value), Number(endSlider.value));
     syncTrim();
   };
-  slider.addEventListener('change', commit);
+
+  for (const slider of [startSlider, endSlider]) {
+    slider.addEventListener('input', preview);
+    slider.addEventListener('change', commit);
+  }
 
   reset.addEventListener('click', () => {
-    slider.value = String(looper.trimRange.max);
-    commit();
+    looper.resetTrim();
+    syncTrim();
   });
 }
 
-/** Keep the trim control in step with the loop it is editing. */
+function describeTrim(from: number, to: number, take: number): string {
+  const head = from;
+  const tail = take - to;
+  const parts: string[] = [`${(to - from).toFixed(3)} s`];
+  if (head >= 0.0005) parts.push(`start +${(head * 1000).toFixed(0)} ms`);
+  if (tail >= 0.0005) parts.push(`end −${(tail * 1000).toFixed(0)} ms`);
+  return parts.join('   ');
+}
+
+/** Keep the trim controls in step with the loop they are editing. */
 function syncTrim(): void {
   const bar = el<HTMLDivElement>('trim-bar');
-  const slider = el<HTMLInputElement>('trim-loop');
+  const startSlider = el<HTMLInputElement>('trim-start');
+  const endSlider = el<HTMLInputElement>('trim-end');
   const readout = el<HTMLOutputElement>('trim-value');
-  const { min, max } = looper.trimRange;
+  const { takeSeconds, startSec, endSec, minSec } = looper.trim;
 
-  if (max <= 0) {
+  if (takeSeconds <= 0) {
     bar.classList.add('hidden');
     return;
   }
   bar.classList.remove('hidden');
-  slider.min = String(min);
-  slider.max = String(max.toFixed(3));
-  slider.step = '0.001';
+
+  // Each handle is bounded by the other, so the window can never invert.
+  startSlider.min = '0';
+  startSlider.max = Math.max(0, takeSeconds - minSec).toFixed(3);
+  endSlider.min = Math.min(takeSeconds, minSec).toFixed(3);
+  endSlider.max = takeSeconds.toFixed(3);
+
   if (!bar.classList.contains('is-dragging')) {
-    slider.value = String(looper.loopDuration);
-    const cut = max - looper.loopDuration;
-    readout.textContent =
-      cut < 0.0005
-        ? `${looper.loopDuration.toFixed(3)} s`
-        : `${looper.loopDuration.toFixed(3)} s  (−${(cut * 1000).toFixed(0)} ms)`;
+    startSlider.value = String(startSec);
+    endSlider.value = String(endSec);
+    readout.textContent = describeTrim(startSec, endSec, takeSeconds);
   }
-  el<HTMLButtonElement>('trim-reset').disabled = max - looper.loopDuration < 0.0005;
+  el<HTMLButtonElement>('trim-reset').disabled =
+    startSec < 0.0005 && takeSeconds - endSec < 0.0005;
 }

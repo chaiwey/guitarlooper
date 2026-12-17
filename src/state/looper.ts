@@ -45,6 +45,17 @@ const TAKE_HEADROOM_SEC = 0.15;
 /** A loop can never be trimmed below this -- shorter is not a loop. */
 export const MIN_LOOP_SEC = 0.25;
 
+/**
+ * When an overdub actually captures.
+ *
+ * 'next'    — wait for the next loop boundary, then record one full cycle.
+ *             Predictable: press whenever, it starts at the top.
+ * 'current' — capture the cycle already in progress, retroactively. Useful
+ *             when you are already playing along and want to keep what you
+ *             just played, but surprising if you press record and then start.
+ */
+export type OverdubMode = 'next' | 'current';
+
 export interface LooperSnapshot {
   state: TransportState;
   armedTrack: number;
@@ -76,6 +87,8 @@ export class Looper {
   private muted = new Set<number>();
   private soloed = new Set<number>();
 
+  /** Where the loop begins inside the take. Trimming the front moves this. */
+  private loopStartFrames = 0;
   /** Active loop length in frames. Trimming changes this; takes do not move. */
   private loopFrames = 0;
   /** Longest take held, which is the ceiling for un-trimming. */
@@ -94,6 +107,10 @@ export class Looper {
   private finalizing = false;
   private autoCloseTimer: number | null = null;
   private countInTimer: number | null = null;
+  private takeStartTimer: number | null = null;
+  private overdubMode: OverdubMode = 'next';
+  /** Context time an armed overdub begins capturing. */
+  private pendingTakeStart = 0;
 
   private bpm = 90;
   private beatsPerBar = 4;
@@ -133,12 +150,31 @@ export class Looper {
     return this.sampleRate > 0 ? (this.latencyOffsetFrames / this.sampleRate) * 1000 : 0;
   }
 
-  /** Trim bounds in seconds: how short, and how long, the loop may be set. */
-  get trimRange(): { min: number; max: number } {
+  /** The editable take, and where the loop currently sits inside it. */
+  get trim(): { takeSeconds: number; startSec: number; endSec: number; minSec: number } {
+    const sr = this.sampleRate || 1;
     return {
-      min: MIN_LOOP_SEC,
-      max: this.recordedFrames > 0 ? this.recordedFrames / this.sampleRate : 0,
+      takeSeconds: this.recordedFrames / sr,
+      startSec: this.loopStartFrames / sr,
+      endSec: (this.loopStartFrames + this.loopFrames) / sr,
+      minSec: MIN_LOOP_SEC,
     };
+  }
+
+  get overdubTiming(): OverdubMode {
+    return this.overdubMode;
+  }
+
+  setOverdubMode(mode: OverdubMode): void {
+    this.overdubMode = mode;
+    this.emit();
+  }
+
+  /** Seconds until an armed overdub starts capturing. 0 when not waiting. */
+  secondsUntilTakeStart(): number {
+    const ctx = this.engine.ctx;
+    if (!ctx || this.state !== 'waiting') return 0;
+    return Math.max(0, this.pendingTakeStart - ctx.currentTime);
   }
 
   get tempo(): { bpm: number; beatsPerBar: number; countInBeats: number; click: boolean } {
@@ -242,6 +278,12 @@ export class Looper {
       this.emit();
       return;
     }
+    if (this.state === 'waiting') {
+      this.cancelAutoClose();
+      this.state = 'playing';
+      this.emit();
+      return;
+    }
     if (this.state === 'recording-master' || this.state === 'recording-track') {
       this.cancelAutoClose();
       void this.finishTake();
@@ -255,17 +297,42 @@ export class Looper {
     if (!ctx) return;
 
     if (this.hasLoop) {
-      this.state = 'recording-track';
-      this.takeStartFrame = this.engine.currentFrame;
-      // One-press overdubbing: because capture is retroactive, pressing record
-      // part-way through a cycle still yields that whole cycle. So close
-      // automatically at the boundary rather than making you catch it.
       const boundary = nextBoundary(ctx.currentTime, this.loopStartTime, this.loopDuration);
-      const delayMs = (boundary - ctx.currentTime) * 1000 + AUTO_CLOSE_MARGIN_MS;
-      this.autoCloseTimer = window.setTimeout(() => {
-        this.autoCloseTimer = null;
-        void this.finishTake();
-      }, delayMs);
+      const duration = this.loopDuration;
+
+      if (this.overdubMode === 'current') {
+        // Retroactive: keep the cycle you are already playing. Closes at the
+        // boundary that is about to arrive.
+        this.state = 'recording-track';
+        this.autoCloseTimer = window.setTimeout(
+          () => {
+            this.autoCloseTimer = null;
+            void this.finishTake();
+          },
+          (boundary - ctx.currentTime) * 1000 + AUTO_CLOSE_MARGIN_MS,
+        );
+      } else {
+        // Wait for the top of the next cycle, then capture exactly one cycle.
+        // This is the predictable reading of "record": nothing you played
+        // before pressing it ends up in the take.
+        this.pendingTakeStart = boundary;
+        this.state = 'waiting';
+        this.takeStartTimer = window.setTimeout(
+          () => {
+            this.takeStartTimer = null;
+            this.state = 'recording-track';
+            this.emit();
+          },
+          Math.max(0, (boundary - ctx.currentTime) * 1000),
+        );
+        this.autoCloseTimer = window.setTimeout(
+          () => {
+            this.autoCloseTimer = null;
+            void this.finishTake();
+          },
+          (boundary + duration - ctx.currentTime) * 1000 + AUTO_CLOSE_MARGIN_MS,
+        );
+      }
       this.emit();
       return;
     }
@@ -312,6 +379,10 @@ export class Looper {
     if (this.autoCloseTimer !== null) {
       clearTimeout(this.autoCloseTimer);
       this.autoCloseTimer = null;
+    }
+    if (this.takeStartTimer !== null) {
+      clearTimeout(this.takeStartTimer);
+      this.takeStartTimer = null;
     }
   }
 
@@ -403,6 +474,7 @@ export class Looper {
       this.takeSources[this.armedTrack] = slice.samples;
 
       if (isMaster) {
+        this.loopStartFrames = 0;
         this.loopFrames = length;
         // The musical length, NOT length + headroom. The headroom stays
         // reserved as crossfade material, so there is always something to
@@ -444,22 +516,32 @@ export class Looper {
    * redefines what a cycle means, and hearing it from the start is how you
    * judge the trim.
    */
-  setLoopSeconds(seconds: number): void {
+  setLoopBounds(startSec: number, endSec: number): void {
     const ctx = this.engine.ctx;
     if (!ctx || this.recordedFrames <= 0) return;
 
-    const frames = Math.round(
-      Math.max(
-        MIN_LOOP_SEC * ctx.sampleRate,
-        Math.min(seconds * ctx.sampleRate, this.recordedFrames),
-      ),
-    );
-    if (frames === this.loopFrames) return;
+    const sr = ctx.sampleRate;
+    const minFrames = Math.round(MIN_LOOP_SEC * sr);
 
-    this.loopFrames = frames;
+    let start = Math.round(Math.max(0, startSec * sr));
+    let end = Math.round(Math.min(endSec * sr, this.recordedFrames));
+    // Keep the window valid whichever handle moved.
+    if (end - start < minFrames) {
+      if (start + minFrames <= this.recordedFrames) end = start + minFrames;
+      else {
+        end = this.recordedFrames;
+        start = Math.max(0, end - minFrames);
+      }
+    }
+
+    if (start === this.loopStartFrames && end - start === this.loopFrames) return;
+
+    this.loopStartFrames = start;
+    this.loopFrames = end - start;
     for (let index = 0; index < TRACK_COUNT; index++) this.rebuildTrack(index);
 
     const wasPlaying = this.state === 'playing';
+    this.cancelAutoClose();
     for (const track of this.tracks) track.stop();
 
     if (wasPlaying) {
@@ -470,6 +552,12 @@ export class Looper {
       if (this.clickEnabled) this.startClickWithLoop();
     }
     this.emit();
+  }
+
+  /** Reset the loop to the whole recorded take. */
+  resetTrim(): void {
+    if (this.sampleRate <= 0) return;
+    this.setLoopBounds(0, this.recordedFrames / this.sampleRate);
   }
 
   /** Rebuild one track's playable buffer from its raw take. */
@@ -487,6 +575,7 @@ export class Looper {
 
     const samples = buildLoopBuffer(
       source,
+      this.loopStartFrames,
       this.loopFrames,
       undefined,
       ctx.sampleRate,
@@ -558,6 +647,7 @@ export class Looper {
     this.applyMix();
     if (this.tracks.every((track) => track.isEmpty)) {
       this.loopFrames = 0;
+      this.loopStartFrames = 0;
       this.recordedFrames = 0;
       this.barLocked = false;
       this.metronome?.stop();
@@ -575,6 +665,7 @@ export class Looper {
     this.soloed.clear();
     this.muted.clear();
     this.loopFrames = 0;
+    this.loopStartFrames = 0;
     this.recordedFrames = 0;
     this.barLocked = false;
     this.state = 'idle';

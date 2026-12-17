@@ -33,7 +33,11 @@ export function crossfadeFramesFor(
 }
 
 /**
- * Build a loop of exactly `lengthFrames` from `source`.
+ * Build a loop of exactly `lengthFrames` from `source`, beginning at
+ * `startFrame`.
+ *
+ * The start offset is what lets the loop be trimmed from the front as well as
+ * the back -- a hand-recorded take usually has slack at both ends.
  *
  * Shorter sources are zero-padded (a track recorded at a shorter loop length
  * that is later lengthened). Where the source runs past the loop point, that
@@ -41,26 +45,28 @@ export function crossfadeFramesFor(
  */
 export function buildLoopBuffer(
   source: Float32Array,
+  startFrame: number,
   lengthFrames: number,
   crossfadeSec = DEFAULT_CROSSFADE_SEC,
   sampleRate = 44100,
 ): Float32Array<ArrayBuffer> {
   const length = Math.max(0, Math.floor(lengthFrames));
+  const start = Math.max(0, Math.floor(startFrame));
   const out = new Float32Array(length);
   if (length === 0) return out;
 
-  const copy = Math.min(length, source.length);
-  out.set(source.subarray(0, copy), 0);
+  const copy = Math.max(0, Math.min(length, source.length - start));
+  if (copy > 0) out.set(source.subarray(start, start + copy), 0);
 
-  const available = source.length - length;
+  const available = source.length - (start + length);
   const fade = crossfadeFramesFor(crossfadeSec, sampleRate, length, available);
   if (fade <= 0) return out;
 
   // Equal power, so the blend holds a constant level rather than dipping.
   for (let i = 0; i < fade; i++) {
     const w = (i + 0.5) / fade;
-    const tail = source[length + i] ?? 0;
-    const head = source[i] ?? 0;
+    const tail = source[start + length + i] ?? 0;
+    const head = source[start + i] ?? 0;
     out[i] = tail * Math.cos((w * Math.PI) / 2) + head * Math.sin((w * Math.PI) / 2);
   }
   return out;

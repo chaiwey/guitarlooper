@@ -526,3 +526,17 @@ kbd {
   white-space: nowrap;
 }
 .trim.is-dragging output { color: var(--ink); }
+
+/* Two-handle trim: separate start and end, each bounded by the other. */
+.trim { flex-wrap: wrap; }
+.trim-row { display: flex; align-items: center; gap: 8px; flex: 1 1 260px; min-width: 0; }
+.trim-row label {
+  font-size: 11px;
+  color: var(--ink-muted);
+  min-width: 34px;
+}
+.trim-row input[type='range'] { flex: 1; min-width: 0; accent-color: var(--ink-dim); }
+
+/* Armed-and-waiting: the take has not started yet, so this is not recording. */
+.rec-button.is-armed { border-color: var(--ink-muted); }
+.rec-button.is-armed .rec-dot { transform: scale(0.6); opacity: 0.75; }

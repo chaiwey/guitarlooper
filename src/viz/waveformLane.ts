@@ -25,7 +25,7 @@ export class WaveformLane {
   private readonly offscreenCtx: CanvasRenderingContext2D;
 
   private envelope: PeakEnvelope | null = null;
-  private trimPreview: number | null = null;
+  private trimPreview: { start: number; end: number } | null = null;
   private samples: Float32Array | null = null;
   private options: WaveformLaneOptions;
   private cssWidth = 0;
@@ -89,11 +89,11 @@ export class WaveformLane {
   }
 
   /**
-   * Show where a pending trim would cut, as a fraction of the current loop.
+   * Show where a pending trim would cut, as fractions of the current loop.
    * Deliberately neutral, not red -- red belongs to the record control alone.
    */
-  setTrimPreview(position: number | null): void {
-    this.trimPreview = position;
+  setTrimPreview(range: { start: number; end: number } | null): void {
+    this.trimPreview = range;
   }
 
   setOptions(options: Partial<WaveformLaneOptions>): void {
@@ -137,20 +137,26 @@ export class WaveformLane {
     this.ctx.clearRect(0, 0, width, height);
     this.ctx.drawImage(this.offscreen, 0, 0, width, height);
 
-    if (this.trimPreview !== null && this.trimPreview < 1) {
-      const cut = this.trimPreview * width;
-      // Dim what would be discarded, so the cut reads as removal.
+    if (this.trimPreview !== null) {
+      const from = this.trimPreview.start * width;
+      const to = this.trimPreview.end * width;
+
+      // Dim what would be discarded at each end, so the cut reads as removal.
       this.ctx.fillStyle = 'rgba(11, 12, 14, 0.74)';
-      this.ctx.fillRect(cut, 0, width - cut, height);
+      if (from > 0) this.ctx.fillRect(0, 0, from, height);
+      if (to < width) this.ctx.fillRect(to, 0, width - to, height);
 
       this.ctx.save();
       this.ctx.setLineDash([3, 3]);
       this.ctx.strokeStyle = 'rgba(233, 234, 236, 0.9)';
       this.ctx.lineWidth = 1;
-      this.ctx.beginPath();
-      this.ctx.moveTo(Math.round(cut) + 0.5, 0);
-      this.ctx.lineTo(Math.round(cut) + 0.5, height);
-      this.ctx.stroke();
+      for (const x of [from, to]) {
+        if (x <= 0 || x >= width) continue;
+        this.ctx.beginPath();
+        this.ctx.moveTo(Math.round(x) + 0.5, 0);
+        this.ctx.lineTo(Math.round(x) + 0.5, height);
+        this.ctx.stroke();
+      }
       this.ctx.restore();
     }
 
