@@ -12,7 +12,10 @@ import { WaveformLane } from '../viz/waveformLane.ts';
 
 export interface TrackLaneState {
   armed: boolean;
+  /** The user's own mute. What the M button shows. */
   muted: boolean;
+  /** Quiet because something else is soloed. Dims the waveform, not the button. */
+  silencedBySolo: boolean;
   soloed: boolean;
   empty: boolean;
   recording: boolean;
@@ -29,7 +32,7 @@ export class TrackLane {
   private readonly clearButton: HTMLButtonElement;
   private readonly levelInput: HTMLInputElement;
   private readonly hint: HTMLElement;
-  private lastMuted = false;
+  private lastQuiet = false;
 
   constructor(index: number, looper: Looper) {
     this.index = index;
@@ -106,7 +109,9 @@ export class TrackLane {
     this.root.classList.toggle('is-armed', state.armed);
     this.root.classList.toggle('is-empty', state.empty);
     this.root.classList.toggle('is-recording', state.recording);
+    const quiet = state.muted || state.silencedBySolo;
     this.root.classList.toggle('is-muted', state.muted);
+    this.root.classList.toggle('is-silenced', quiet);
     this.root.classList.toggle('is-soloed', state.soloed);
 
     this.armButton.setAttribute('aria-pressed', String(state.armed));
@@ -115,9 +120,10 @@ export class TrackLane {
     this.clearButton.disabled = state.empty;
 
     // Repainting the cached envelope is not free, so only on real change.
-    if (state.muted !== this.lastMuted) {
-      this.lastMuted = state.muted;
-      this.waveform.setOptions({ muted: state.muted });
+    // The waveform dims whenever the track is inaudible, for either reason.
+    if (quiet !== this.lastQuiet) {
+      this.lastQuiet = quiet;
+      this.waveform.setOptions({ muted: quiet });
     }
 
     // The empty state teaches the interface rather than saying "no audio".

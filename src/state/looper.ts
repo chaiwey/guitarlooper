@@ -3,6 +3,7 @@ import { buildLoopBuffer, quantizeToBars } from '../audio/loopEdit.ts';
 import { Metronome } from '../audio/metronome.ts';
 import { LoopRecorder } from '../audio/recorder.ts';
 import { LoopTrack } from '../audio/track.ts';
+import { isAudible, isSilencedBySolo, type MixState } from './mix.ts';
 import {
   framesToSeconds,
   nextBoundary,
@@ -53,8 +54,11 @@ export interface LooperSnapshot {
   tracks: {
     index: number;
     empty: boolean;
+    /** The user's own mute, which is what the M button reflects. */
     muted: boolean;
     soloed: boolean;
+    /** Quiet only because another track is soloed. */
+    silencedBySolo: boolean;
   }[];
 }
 
@@ -68,6 +72,8 @@ export class Looper {
 
   private state: TransportState = 'idle';
   private armedTrack = 0;
+  /** Hand mutes, kept separate from solo so releasing a solo cannot erase them. */
+  private muted = new Set<number>();
   private soloed = new Set<number>();
 
   /** Active loop length in frames. Trimming changes this; takes do not move. */
@@ -519,22 +525,27 @@ export class Looper {
   }
 
   setMuted(index: number, muted: boolean): void {
-    this.tracks[index]?.setMuted(muted);
+    if (muted) this.muted.add(index);
+    else this.muted.delete(index);
+    this.applyMix();
     this.emit();
   }
 
   toggleSolo(index: number): void {
     if (this.soloed.has(index)) this.soloed.delete(index);
     else this.soloed.add(index);
-    this.applySolo();
+    this.applyMix();
     this.emit();
   }
 
-  private applySolo(): void {
-    const anySoloed = this.soloed.size > 0;
+  private get mixState(): MixState {
+    return { muted: this.muted, soloed: this.soloed };
+  }
+
+  /** Derive every track's audibility from mute and solo together. */
+  private applyMix(): void {
     for (const track of this.tracks) {
-      const audible = !anySoloed || this.soloed.has(track.index);
-      track.setMuted(!audible);
+      track.setMuted(!isAudible(track.index, this.mixState));
     }
   }
 
@@ -543,6 +554,8 @@ export class Looper {
     this.takeSources[index] = null;
     this.loopSamples[index] = null;
     this.soloed.delete(index);
+    this.muted.delete(index);
+    this.applyMix();
     if (this.tracks.every((track) => track.isEmpty)) {
       this.loopFrames = 0;
       this.recordedFrames = 0;
@@ -560,6 +573,7 @@ export class Looper {
     this.takeSources = this.takeSources.map(() => null);
     this.loopSamples = this.loopSamples.map(() => null);
     this.soloed.clear();
+    this.muted.clear();
     this.loopFrames = 0;
     this.recordedFrames = 0;
     this.barLocked = false;
@@ -585,8 +599,9 @@ export class Looper {
       tracks: this.tracks.map((track) => ({
         index: track.index,
         empty: track.isEmpty,
-        muted: track.isMuted,
+        muted: this.muted.has(track.index),
         soloed: this.soloed.has(track.index),
+        silencedBySolo: isSilencedBySolo(track.index, this.mixState),
       })),
     };
   }

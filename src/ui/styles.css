@@ -314,8 +314,8 @@ button, input, select { font: inherit; }
 
 .lane.is-recording { background: color-mix(in srgb, var(--rec) 7%, transparent); }
 .lane.is-recording .lane-hint { color: var(--rec); }
-.lane.is-muted .lane-chip { opacity: 0.3; }
-.lane.is-muted .lane-name { color: var(--ink-dim); }
+.lane.is-silenced .lane-chip { opacity: 0.3; }
+.lane.is-silenced .lane-name { color: var(--ink-dim); }
 .lane.is-armed .lane-name { color: var(--ink); }
 
 /* ============================================================== setup ==== */

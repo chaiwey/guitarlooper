@@ -311,6 +311,7 @@ function render(): void {
     lane.render({
       armed: snapshot.armedTrack === lane.index,
       muted: track.muted,
+      silencedBySolo: track.silencedBySolo,
       soloed: track.soloed,
       empty: track.empty,
       recording: recording && snapshot.armedTrack === lane.index,
